@@ -1244,3 +1244,72 @@ fn aborts_oversized_chunked_407_drain_incrementally_and_reconnects_for_kerberos(
     assert!(resp.ends_with("done"));
     t_swg.join().unwrap();
 }
+
+#[test]
+fn active_streaming_upload_survives_past_handshake_timeout_and_preserves_framing() {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+
+    const UPLOAD_LEN: usize = 70_000; // > 64 KiB so it uses concurrent streaming path
+    let t_origin = thread::spawn(move || {
+        let (mut s, _) = origin.accept().unwrap();
+        let h = read_head(&mut s, 8192).unwrap();
+        let h_str = String::from_utf8_lossy(&h.head);
+        // Connection: Content-Length must NOT have stripped Content-Length!
+        assert!(
+            h_str.contains(&format!("Content-Length: {UPLOAD_LEN}\r\n")),
+            "Content-Length missing: {h_str}"
+        );
+        let mut received = h.leftover.len();
+        let mut buf = [0u8; 8192];
+        while received < UPLOAD_LEN {
+            let n = s.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            received += n;
+        }
+        assert_eq!(received, UPLOAD_LEN);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nstreamed")
+            .unwrap();
+    });
+
+    let cfg = ProxyConfig {
+        handshake_timeout: Duration::from_millis(200),
+        ..ProxyConfig::default()
+    };
+    let proxy = start_test_proxy(
+        cfg,
+        MockPac {
+            result: Ok(vec![ProxyHop::Direct]),
+        },
+        MockDns::new(&[], Arc::new(AtomicUsize::new(0))),
+        MockAuth {
+            mode: MockAuthMode::NoCredentials,
+            calls: Arc::new(AtomicUsize::new(0)),
+            spns: Arc::new(Mutex::new(Vec::new())),
+        },
+        MapDialer::new(&[("slow-upload.example", 80, origin_addr)]),
+    );
+
+    let mut cli = TcpStream::connect(proxy.addr).unwrap();
+    cli.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let head = format!(
+        "POST http://slow-upload.example/put HTTP/1.1\r\nHost: slow-upload.example\r\nConnection: Content-Length\r\nContent-Length: {UPLOAD_LEN}\r\n\r\n"
+    );
+    cli.write_all(head.as_bytes()).unwrap();
+    // Trickle 7 chunks of 10,000 bytes spaced 60ms apart (~420ms total > 200ms handshake_timeout).
+    let chunk = vec![b'U'; 10_000];
+    for _ in 0..7 {
+        cli.write_all(&chunk).unwrap();
+        cli.flush().unwrap();
+        thread::sleep(Duration::from_millis(60));
+    }
+
+    let mut resp = Vec::new();
+    cli.read_to_end(&mut resp).unwrap();
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_str}");
+    assert!(resp_str.ends_with("streamed"), "{resp_str}");
+    t_origin.join().unwrap();
+}
