@@ -697,19 +697,11 @@ fn upstream_407_without_negotiate_kdc_no_creds_and_403_never_fall_back_to_direct
 #[test]
 fn optional_allowed_proxies_pinning_enforces_pre_and_post_cname_and_cidr() {
     let mock_swg = TcpListener::bind("127.0.0.1:0").unwrap();
+    mock_swg.set_nonblocking(true).unwrap();
     let mock_swg_addr = mock_swg.local_addr().unwrap();
 
     // Case 1: Raw proxy host allowed (.alize) BUT CNAME redirects to rogue.attacker.invalid ->
-    // MUST block with 403 BEFORE SSPI is invoked!
-    let t_cname = thread::spawn(move || {
-        let (mut s, _) = mock_swg.accept().unwrap();
-        let _ = read_head(&mut s, 8192).unwrap();
-        s.write_all(
-            b"HTTP/1.1 407 Proxy Auth Required\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 0\r\n\r\n",
-        )
-        .unwrap();
-    });
-
+    // MUST block with 403 BEFORE dialing the proxy or invoking SSPI!
     let auth_calls = Arc::new(AtomicUsize::new(0));
     let cfg = ProxyConfig {
         allowed_proxies: parse_proxy_pin_list(".alize, 161.48.0.0/16").unwrap(),
@@ -744,7 +736,10 @@ fn optional_allowed_proxies_pinning_enforces_pre_and_post_cname_and_cidr() {
     );
     assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
     assert!(resp.contains("X-Proxy-Error: proxy-not-allowed"));
-    t_cname.join().unwrap();
+    assert!(
+        mock_swg.accept().is_err(),
+        "rogue post-CNAME proxy must not be dialed"
+    );
     assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
 
     // Case 2: Raw proxy host NOT in allowed_proxies (.evilalize suffix trick) -> blocked pre-connect.
@@ -1390,4 +1385,200 @@ fn uses_refreshed_pac_hops_when_stale_proxy_fails() {
     assert!(resp.ends_with("refreshed"), "{resp}");
     assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
     t_swg.join().unwrap();
+}
+
+#[test]
+fn enforces_post_cname_pinning_for_unauthenticated_proxies() {
+    let evil_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let evil_addr = evil_proxy.local_addr().unwrap();
+    let dns_calls = Arc::new(AtomicUsize::new(0));
+
+    let cfg = ProxyConfig {
+        allowed_proxies: parse_proxy_pin_list(".corp.example").unwrap(),
+        ..ProxyConfig::default()
+    };
+    let proxy = start_test_proxy(
+        cfg,
+        MockPac {
+            result: Ok(vec![ProxyHop::HttpProxy {
+                host: "alias.corp.example".to_owned(),
+                port: 8080,
+            }]),
+        },
+        // Alias matches .corp.example, but forward CNAME points outside the allowlist!
+        MockDns::new(
+            &[("alias.corp.example", "rogue.outside.invalid")],
+            Arc::clone(&dns_calls),
+        ),
+        MockAuth {
+            mode: MockAuthMode::NoCredentials,
+            calls: Arc::new(AtomicUsize::new(0)),
+            spns: Arc::new(Mutex::new(Vec::new())),
+        },
+        MapDialer::new(&[("alias.corp.example", 8080, evil_addr)]),
+    );
+
+    let resp = send_raw_and_read_all(
+        proxy.addr,
+        b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{resp}");
+    assert!(resp.contains("X-Proxy-Error: proxy-not-allowed"));
+    assert!(dns_calls.load(Ordering::SeqCst) >= 1);
+}
+
+#[test]
+fn rejects_unsupported_proxy_scheme_during_pac_refresh_without_falling_back_to_stale_direct() {
+    struct SocksOnRefreshPac;
+    impl PacResolver for SocksOnRefreshPac {
+        fn resolve(&self, _url: &str, force_refresh: bool) -> Result<PacResolution, PacError> {
+            if force_refresh {
+                Err(PacError::UnsupportedProxyScheme("SOCKS".to_owned()))
+            } else {
+                Ok(PacResolution {
+                    hops: vec![
+                        ProxyHop::HttpProxy {
+                            host: "dead-proxy.corp.example".to_owned(),
+                            port: 8080,
+                        },
+                        ProxyHop::Direct,
+                    ],
+                    source: PacSource::PacScript,
+                })
+            }
+        }
+        fn describe_config(&self) -> Result<IeProxySnapshot, PacError> {
+            Ok(IeProxySnapshot {
+                auto_detect: false,
+                auto_config_url: Some("http://proxy.example/pac".to_owned()),
+                static_proxy: None,
+                static_bypass: None,
+            })
+        }
+    }
+
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+
+    let proxy = start_test_proxy(
+        ProxyConfig::default(),
+        SocksOnRefreshPac,
+        MockDns::new(&[], Arc::new(AtomicUsize::new(0))),
+        MockAuth {
+            mode: MockAuthMode::NoCredentials,
+            calls: Arc::new(AtomicUsize::new(0)),
+            spns: Arc::new(Mutex::new(Vec::new())),
+        },
+        // Origin is reachable via DIRECT, so falling back to stale DIRECT would have returned 200.
+        MapDialer::new(&[("example.com", 80, origin_addr)]),
+    );
+
+    let resp = send_raw_and_read_all(
+        proxy.addr,
+        b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{resp}");
+    assert!(resp.contains("X-Proxy-Error: unsupported-proxy-scheme"));
+}
+
+#[test]
+fn dechunks_chunked_response_for_http10_client() {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+
+    let t_origin = thread::spawn(move || {
+        let (mut s, _) = origin.accept().unwrap();
+        let _ = read_head(&mut s, 8192).unwrap();
+        s.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ignore\r\n\r\n",
+        )
+        .unwrap();
+    });
+
+    let proxy = start_test_proxy(
+        ProxyConfig::default(),
+        MockPac {
+            result: Ok(vec![ProxyHop::Direct]),
+        },
+        MockDns::new(&[], Arc::new(AtomicUsize::new(0))),
+        MockAuth {
+            mode: MockAuthMode::NoCredentials,
+            calls: Arc::new(AtomicUsize::new(0)),
+            spns: Arc::new(Mutex::new(Vec::new())),
+        },
+        MapDialer::new(&[("legacy.example", 80, origin_addr)]),
+    );
+
+    let resp = send_raw_and_read_all(
+        proxy.addr,
+        b"GET http://legacy.example/data HTTP/1.0\r\nHost: legacy.example\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.0 200 OK\r\n"), "{resp}");
+    assert!(!resp.to_ascii_lowercase().contains("transfer-encoding:"));
+    assert!(resp.ends_with("\r\n\r\nhello world"), "{resp}");
+    t_origin.join().unwrap();
+}
+
+#[test]
+fn reframes_close_delimited_response_as_chunked_and_omits_terminator_on_upstream_timeout() {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+
+    let t_origin = thread::spawn(move || {
+        // Req 1: clean close-delimited EOF -> HTTP/1.1 client gets valid chunked terminator `0\r\n\r\n`.
+        let (mut s1, _) = origin.accept().unwrap();
+        let _ = read_head(&mut s1, 8192).unwrap();
+        s1.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ncomplete")
+            .unwrap();
+        drop(s1);
+
+        // Req 2: close-delimited body stalls past handshake_timeout -> no `0\r\n\r\n` terminator!
+        let (mut s2, _) = origin.accept().unwrap();
+        let _ = read_head(&mut s2, 8192).unwrap();
+        s2.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npart1")
+            .unwrap();
+        s2.flush().unwrap();
+        thread::sleep(Duration::from_millis(350));
+        drop(s2);
+    });
+
+    let cfg = ProxyConfig {
+        handshake_timeout: Duration::from_millis(120),
+        ..ProxyConfig::default()
+    };
+    let proxy = start_test_proxy(
+        cfg,
+        MockPac {
+            result: Ok(vec![ProxyHop::Direct]),
+        },
+        MockDns::new(&[], Arc::new(AtomicUsize::new(0))),
+        MockAuth {
+            mode: MockAuthMode::NoCredentials,
+            calls: Arc::new(AtomicUsize::new(0)),
+            spns: Arc::new(Mutex::new(Vec::new())),
+        },
+        MapDialer::new(&[("eof.example", 80, origin_addr)]),
+    );
+
+    let r1 = send_raw_and_read_all(
+        proxy.addr,
+        b"GET http://eof.example/ok HTTP/1.1\r\nHost: eof.example\r\n\r\n",
+    );
+    assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"), "{r1}");
+    assert!(r1.contains("Transfer-Encoding: chunked\r\n"), "{r1}");
+    assert!(r1.ends_with("8\r\ncomplete\r\n0\r\n\r\n"), "{r1}");
+
+    let r2 = send_raw_and_read_all(
+        proxy.addr,
+        b"GET http://eof.example/stall HTTP/1.1\r\nHost: eof.example\r\n\r\n",
+    );
+    assert!(r2.starts_with("HTTP/1.1 200 OK\r\n"), "{r2}");
+    assert!(r2.contains("Transfer-Encoding: chunked\r\n"), "{r2}");
+    assert!(r2.contains("5\r\npart1\r\n"), "{r2}");
+    assert!(
+        !r2.ends_with("0\r\n\r\n"),
+        "truncated close-delimited body must NOT emit terminating chunk: {r2}"
+    );
+
+    t_origin.join().unwrap();
 }
