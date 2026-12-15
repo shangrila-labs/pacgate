@@ -13,7 +13,7 @@ pub mod registry;
 pub mod sspi;
 pub mod winhttp;
 
-pub use ctrl::install_ctrl_handler;
+pub use ctrl::{install_ctrl_handler, notify_shutdown_complete};
 pub use dns::WinDnsCnameResolver;
 pub use registry::{HKLM_POLICY_SUBKEY, WinHklmPolicyStore};
 pub use sspi::WinSspiKerberosAuth;
