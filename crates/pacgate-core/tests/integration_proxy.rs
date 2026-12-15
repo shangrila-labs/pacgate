@@ -1023,3 +1023,224 @@ fn plain_http_streams_large_body_and_chunked_and_redacts_query_strings() {
     assert!(all_logs.contains("http://archive.ubuntu.com/ubuntu/big.deb"));
     assert!(!all_logs.contains("super_secret_sas"));
 }
+
+#[test]
+fn handles_early_407_during_large_streaming_upload_and_caches_preemptive_kerberos() {
+    let mock_swg = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_swg_addr = mock_swg.local_addr().unwrap();
+
+    let t_swg = thread::spawn(move || {
+        // Upload 1 (cold, > 64 KiB): immediately reply 407 WITHOUT reading the upload body.
+        let (mut s1, _) = mock_swg.accept().unwrap();
+        let h1 = read_head(&mut s1, 8192).unwrap();
+        let h1_str = String::from_utf8_lossy(&h1.head);
+        assert!(!h1_str.contains("Proxy-Authorization:"));
+        s1.write_all(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        drop(s1);
+
+        // Upload 2 (warm): MUST carry preemptive Proxy-Authorization: Negotiate and stream full body.
+        let (mut s2, _) = mock_swg.accept().unwrap();
+        let h2 = read_head(&mut s2, 8192).unwrap();
+        let h2_str = String::from_utf8_lossy(&h2.head);
+        assert!(h2_str.contains("Proxy-Authorization: Negotiate "));
+        let mut received = h2.leftover.len();
+        let mut buf = [0u8; 8192];
+        while received < 100_000 {
+            let n = s2.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            received += n;
+        }
+        assert_eq!(received, 100_000);
+        s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nuploaded")
+            .unwrap();
+    });
+
+    let proxy = start_test_proxy(
+        ProxyConfig::default(),
+        MockPac {
+            result: Ok(vec![ProxyHop::HttpProxy {
+                host: "swg.corp.example".to_owned(),
+                port: 8080,
+            }]),
+        },
+        MockDns::new(&[], Arc::new(AtomicUsize::new(0))),
+        MockAuth {
+            mode: MockAuthMode::ValidSpnego {
+                tokens: vec![synthetic_spnego_kerberos_token(b"upload-tok")],
+            },
+            calls: Arc::new(AtomicUsize::new(0)),
+            spns: Arc::new(Mutex::new(Vec::new())),
+        },
+        MapDialer::new(&[("swg.corp.example", 8080, mock_swg_addr)]),
+    );
+
+    // Cold upload larger than 64 KiB replay buffer: client sends head only (or partial body) while
+    // proxy immediately sends 407; pacgate must capture 407 and cache requires_kerberos.
+    let mut c1 = TcpStream::connect(proxy.addr).unwrap();
+    c1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c1.write_all(
+        b"POST http://upload.example/blob HTTP/1.1\r\nHost: upload.example\r\nContent-Length: 100000\r\n\r\n",
+    )
+    .unwrap();
+    let mut r1 = Vec::new();
+    c1.read_to_end(&mut r1).unwrap();
+    let r1_str = String::from_utf8_lossy(&r1);
+    assert!(
+        r1_str.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+        "{r1_str}"
+    );
+    assert!(r1_str.contains("X-Proxy-Error: cold-streaming-407-retry"));
+
+    // Second upload must now succeed with preemptive Kerberos in 1 RTT!
+    let mut c2 = TcpStream::connect(proxy.addr).unwrap();
+    c2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c2.write_all(
+        b"POST http://upload.example/blob HTTP/1.1\r\nHost: upload.example\r\nContent-Length: 100000\r\n\r\n",
+    )
+    .unwrap();
+    c2.write_all(&vec![b'Z'; 100_000]).unwrap();
+    let mut r2 = Vec::new();
+    c2.read_to_end(&mut r2).unwrap();
+    let r2_str = String::from_utf8_lossy(&r2);
+    assert!(r2_str.starts_with("HTTP/1.1 200 OK\r\n"), "{r2_str}");
+    assert!(r2_str.ends_with("uploaded"));
+
+    t_swg.join().unwrap();
+}
+
+#[test]
+fn handles_expect_100_continue_103_early_hints_and_regenerates_mismatched_host() {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+
+    let t_origin = thread::spawn(move || {
+        // Req 1: Expect: 100-continue with small body -> sends 100 Continue, reads body, replies 200.
+        let (mut s1, _) = origin.accept().unwrap();
+        let h1 = read_head(&mut s1, 8192).unwrap();
+        let h1_str = String::from_utf8_lossy(&h1.head);
+        assert!(h1_str.contains("Host: real.example:8080\r\n"), "{h1_str}");
+        assert!(!h1_str.contains("Host: wrong.example"), "{h1_str}");
+        s1.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+        s1.flush().unwrap();
+        let mut body = h1.leftover;
+        while body.len() < 11 {
+            let mut b = [0u8; 64];
+            let n = s1.read(&mut b).unwrap();
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&b[..n]);
+        }
+        assert_eq!(&body[..11], b"hello-world");
+        s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+
+        // Req 2: Sends 103 Early Hints + 200 OK coalesced in the same TCP write.
+        let (mut s2, _) = origin.accept().unwrap();
+        let _ = read_head(&mut s2, 8192).unwrap();
+        s2.write_all(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal",
+        )
+        .unwrap();
+    });
+
+    let proxy = start_test_proxy(
+        ProxyConfig::default(),
+        MockPac {
+            result: Ok(vec![ProxyHop::Direct]),
+        },
+        MockDns::new(&[], Arc::new(AtomicUsize::new(0))),
+        MockAuth {
+            mode: MockAuthMode::NoCredentials,
+            calls: Arc::new(AtomicUsize::new(0)),
+            spns: Arc::new(Mutex::new(Vec::new())),
+        },
+        MapDialer::new(&[("real.example", 8080, origin_addr)]),
+    );
+
+    // Client 1: Expect: 100-continue + mismatched Host header.
+    let mut c1 = TcpStream::connect(proxy.addr).unwrap();
+    c1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c1.write_all(
+        b"POST http://real.example:8080/upload HTTP/1.1\r\nHost: wrong.example\r\nExpect: 100-continue\r\nContent-Length: 11\r\n\r\n",
+    )
+    .unwrap();
+    let interim = read_head(&mut c1, 4096).unwrap();
+    assert!(String::from_utf8_lossy(&interim.head).starts_with("HTTP/1.1 100 Continue\r\n"));
+    c1.write_all(b"hello-world").unwrap();
+    let mut final1 = interim.leftover;
+    c1.read_to_end(&mut final1).unwrap();
+    let final1_str = String::from_utf8_lossy(&final1);
+    assert!(
+        final1_str.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{final1_str}"
+    );
+    assert!(final1_str.ends_with("ok"));
+
+    // Client 2: receives both 103 Early Hints and final 200 OK.
+    let resp2 = send_raw_and_read_all(
+        proxy.addr,
+        b"GET http://real.example:8080/page HTTP/1.1\r\nHost: real.example:8080\r\n\r\n",
+    );
+    assert!(resp2.contains("HTTP/1.1 103 Early Hints\r\n"), "{resp2}");
+    assert!(resp2.contains("HTTP/1.1 200 OK\r\n"), "{resp2}");
+    assert!(resp2.ends_with("final"), "{resp2}");
+
+    t_origin.join().unwrap();
+}
+
+#[test]
+fn aborts_oversized_chunked_407_drain_incrementally_and_reconnects_for_kerberos() {
+    let mock_swg = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_swg_addr = mock_swg.local_addr().unwrap();
+
+    let t_swg = thread::spawn(move || {
+        // Conn 1: 407 with chunked body declaring a 300 KiB chunk (> 256 KiB drain cap).
+        let (mut s1, _) = mock_swg.accept().unwrap();
+        let _ = read_head(&mut s1, 8192).unwrap();
+        // Send header + chunk size line exceeding 256 KiB (0x4b000 = 307200) without sending payload;
+        // pacgate must abort draining immediately on the chunk header and open Conn 2!
+        let _ = s1.write_all(
+            b"HTTP/1.1 407 Proxy Auth Required\r\nProxy-Authenticate: Negotiate\r\nTransfer-Encoding: chunked\r\n\r\n4b000\r\n",
+        );
+
+        // Conn 2: fresh connection with Kerberos Negotiate token -> 200 OK.
+        let (mut s2, _) = mock_swg.accept().unwrap();
+        let h2 = read_head(&mut s2, 8192).unwrap();
+        assert!(String::from_utf8_lossy(&h2.head).contains("Proxy-Authorization: Negotiate "));
+        s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+            .unwrap();
+    });
+
+    let proxy = start_test_proxy(
+        ProxyConfig::default(),
+        MockPac {
+            result: Ok(vec![ProxyHop::HttpProxy {
+                host: "swg-chunked.corp.example".to_owned(),
+                port: 8080,
+            }]),
+        },
+        MockDns::new(&[], Arc::new(AtomicUsize::new(0))),
+        MockAuth {
+            mode: MockAuthMode::ValidSpnego {
+                tokens: vec![synthetic_spnego_kerberos_token(b"chunk-407-tok")],
+            },
+            calls: Arc::new(AtomicUsize::new(0)),
+            spns: Arc::new(Mutex::new(Vec::new())),
+        },
+        MapDialer::new(&[("swg-chunked.corp.example", 8080, mock_swg_addr)]),
+    );
+
+    let resp = send_raw_and_read_all(
+        proxy.addr,
+        b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+    assert!(resp.ends_with("done"));
+    t_swg.join().unwrap();
+}

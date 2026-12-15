@@ -107,24 +107,36 @@ pub trait PolicyStore: Send + Sync {
 /// Establishes outbound TCP connections (abstracted so integration tests can route synthetic
 /// corporate hostnames and literal IPs to loopback mocks without mutating `/etc/hosts`).
 pub trait Dialer: Send + Sync {
+    /// Connects to an upstream proxy host:port (loopback proxies are allowed for tests/local hops).
     fn connect(
         &self,
         host: &str,
         port: u16,
         timeout: std::time::Duration,
     ) -> std::io::Result<std::net::TcpStream>;
+
+    /// Connects directly to an origin destination (`DIRECT` hop). Production implementations
+    /// validate every resolved IP address against [`crate::proxy_pin::is_forbidden_ip`].
+    fn connect_direct(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<std::net::TcpStream> {
+        self.connect(host, port, timeout)
+    }
 }
 
 /// Production TCP dialer using standard OS socket resolution and bounded connect timeout.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemDialer;
 
-impl Dialer for SystemDialer {
-    fn connect(
-        &self,
+impl SystemDialer {
+    fn connect_inner(
         host: &str,
         port: u16,
         timeout: std::time::Duration,
+        forbid_loopback: bool,
     ) -> std::io::Result<std::net::TcpStream> {
         use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
         use std::time::Instant;
@@ -135,6 +147,19 @@ impl Dialer for SystemDialer {
                 std::io::ErrorKind::AddrNotAvailable,
                 format!("no resolved addresses for {host}:{port}"),
             ));
+        }
+        if forbid_loopback {
+            for addr in &addrs {
+                if crate::proxy_pin::is_forbidden_ip(addr.ip()) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "DIRECT target '{host}' resolved to forbidden loopback/unspecified address {}",
+                            addr.ip()
+                        ),
+                    ));
+                }
+            }
         }
         let deadline = Instant::now() + timeout;
         let mut last_err = std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout");
@@ -149,5 +174,46 @@ impl Dialer for SystemDialer {
             }
         }
         Err(last_err)
+    }
+}
+
+impl Dialer for SystemDialer {
+    fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<std::net::TcpStream> {
+        Self::connect_inner(host, port, timeout, false)
+    }
+
+    fn connect_direct(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<std::net::TcpStream> {
+        Self::connect_inner(host, port, timeout, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    use super::{Dialer, SystemDialer};
+
+    #[test]
+    fn system_dialer_connect_direct_blocks_resolved_loopback_addresses() {
+        let err = SystemDialer
+            .connect_direct("127.0.0.1", 80, Duration::from_millis(200))
+            .expect_err("loopback DIRECT must be denied");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+
+        let err2 = SystemDialer
+            .connect_direct("localhost", 80, Duration::from_millis(200))
+            .expect_err("localhost DIRECT must be denied");
+        assert_eq!(err2.kind(), ErrorKind::PermissionDenied);
     }
 }
