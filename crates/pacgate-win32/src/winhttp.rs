@@ -69,7 +69,7 @@ pub(crate) fn translate_proxy_result_entries(
         }
         let default_port = match entry.proxy_scheme {
             SCHEME_HTTP => 80,
-            SCHEME_HTTPS => 443,
+            SCHEME_HTTPS => return Err(PacError::UnsupportedProxyScheme("HTTPS".to_owned())),
             SCHEME_SOCKS => return Err(PacError::UnsupportedProxyScheme("SOCKS".to_owned())),
             SCHEME_FTP => return Err(PacError::UnsupportedProxyScheme("FTP".to_owned())),
             other => {
@@ -779,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn translates_mixed_proxy_and_direct_result_entries_and_rejects_socks() {
+    fn translates_mixed_proxy_and_direct_result_entries_and_rejects_unsupported_schemes() {
         let hops = translate_proxy_result_entries(&[
             ParsedWinHttpEntry {
                 is_proxy: true,
@@ -789,7 +789,7 @@ mod tests {
             },
             ParsedWinHttpEntry {
                 is_proxy: true,
-                proxy_scheme: SCHEME_HTTPS,
+                proxy_scheme: SCHEME_HTTP,
                 host: Some("backup.corp.example".to_owned()),
                 port: 0,
             },
@@ -810,7 +810,7 @@ mod tests {
                 },
                 ProxyHop::HttpProxy {
                     host: "backup.corp.example".to_owned(),
-                    port: 443,
+                    port: 80,
                 },
                 ProxyHop::Direct,
             ]
@@ -821,13 +821,15 @@ mod tests {
             vec![ProxyHop::Direct]
         );
 
-        let err = translate_proxy_result_entries(&[ParsedWinHttpEntry {
-            is_proxy: true,
-            proxy_scheme: SCHEME_SOCKS,
-            host: Some("10.0.0.1".to_owned()),
-            port: 1080,
-        }])
-        .expect_err("SOCKS must be rejected");
-        assert!(matches!(err, PacError::UnsupportedProxyScheme(_)));
+        for (scheme, label) in [(SCHEME_SOCKS, "SOCKS"), (SCHEME_HTTPS, "HTTPS")] {
+            let err = translate_proxy_result_entries(&[ParsedWinHttpEntry {
+                is_proxy: true,
+                proxy_scheme: scheme,
+                host: Some("10.0.0.1".to_owned()),
+                port: 1080,
+            }])
+            .expect_err("unsupported proxy scheme must be rejected");
+            assert_eq!(err, PacError::UnsupportedProxyScheme(label.to_owned()));
+        }
     }
 }
