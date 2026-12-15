@@ -6,8 +6,8 @@ Local Windows HTTP/HTTPS forward proxy (`pacgate.exe`) with live Windows WinHTTP
 
 - **Loopback-only listener:** Binds strictly to `127.0.0.1:<port>` (default `3128`); non-loopback bind addresses are rejected at startup.
 - **Zero TLS MITM:** Pure HTTP/1.1 `CONNECT` raw TCP passthrough; never terminates or inspects TLS.
-- **Kerberos-only SSPI (zero NTLM, zero stored passwords):** Uses Windows SSPI `Negotiate` with `PackageList = "!ntlm"`, a safe-core binary NTLM rejection guard, forward-only CNAME canonicalization (`dnsapi.dll`), and no TGT delegation (`ISC_REQ_DELEGATE` never set).
-- **PAC spoofing defense-in-depth:** Enforces an explicit DNS-label suffix allowlist (default `.alize`, `.finances.gouv.fr`, `.ader.gouv.fr`) both before and after CNAME canonicalization, disables WPAD by default, sets `fAutoLogonIfChallenged = FALSE` on PAC fetch, and supports GPO lock-down under `HKLM\SOFTWARE\Policies\pacgate`.
+- **Kerberos-only SSPI (zero NTLM, zero stored passwords):** Uses reactive-then-cached preemptive Windows SSPI `Negotiate` with `PackageList = "!ntlm"`, a safe-core binary NTLM rejection guard, forward-only CNAME canonicalization (`dnsapi.dll`), and no TGT delegation (`ISC_REQ_DELEGATE` never set), so Active Directory KDC prevents credentials from ever leaking to unregistered proxies.
+- **Zero hardcoded organization rules & optional proxy pinning:** Follows the live Windows PAC verbatim (including literal IPv4/IPv6 proxies without CNAME/SSPI) and never duplicates destination website filtering. Disables WPAD by default, sets `fAutoLogonIfChallenged = FALSE` on PAC fetch, and supports GPO lock-down and optional upstream proxy pinning (`AllowedProxies` DNS-label suffixes and/or IP/CIDR ranges checked before and after CNAME canonicalization) under `HKLM\SOFTWARE\Policies\pacgate`.
 - **ANSSI-PA-074 Rust safety:** Compiler-enforced `#![forbid(unsafe_code)]` on the core proxy engine (`pacgate-core`) and binary (`pacgate`), minimal isolated Win32 FFI (`pacgate-win32`), volatile token zeroization (`pacgate-secret`), and **strictly zero external crate dependencies**.
 
 ## Prerequisites
@@ -40,7 +40,7 @@ pre-commit run gitleaks
 - **CI (`.github/workflows/ci.yml`):** Runs Linux formatting/Clippy/tests/Windows cross-check/SBOM generation, strictly-zero-deps verification, and native Windows MSVC static-CRT build + PE32+ DLL import checks on every PR and push to `main`.
 - **Secret & vulnerability scanning:** Open-source Gitleaks full-history scan (`.github/workflows/gitleaks.yml`) and OSV-Scanner scheduled inventory + PR ratchet (`.github/workflows/osv-scanner.yml`).
 - **Dependabot (`.github/dependabot.yml`):** Weekly grouped minor/patch updates with a 7-day cooldown across `cargo`, `github-actions`, and `pre-commit` (auto-merge disabled).
-- **Releases:** Managed by `release-please` (`0.1.0` initial release, `bump-minor-pre-major: true`, signed via org GitHub App using `vars.RELEASE_PLEASE_APP_CLIENT_ID` and `secrets.RELEASE_PLEASE_APP_PRIVATE_KEY`). Published releases attach an unsigned Windows CI `pacgate-x86_64-pc-windows-msvc.exe`, `pacgate.cdx.json`, and `SHA256SUMS.txt` for pilot testing and hash verification against internal signed builds (`BENA - SIGNATURE DE CODE`).
+- **Releases:** Managed by `release-please` (`0.1.0` initial release, `bump-minor-pre-major: true`, signed via org GitHub App using `vars.RELEASE_PLEASE_APP_CLIENT_ID` and `secrets.RELEASE_PLEASE_APP_PRIVATE_KEY`). Published releases attach an unsigned Windows CI `pacgate-x86_64-pc-windows-msvc.exe`, `pacgate.cdx.json`, and `SHA256SUMS.txt` for pilot testing and hash verification against internally signed enterprise builds.
 
 ## Repository Structure
 
