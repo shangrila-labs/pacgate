@@ -126,8 +126,15 @@ pub mod win {
     /// Typed opaque Windows Registry handle.
     pub type HKey = *mut OpaqueHKey;
 
-    /// Predefined `HKEY_LOCAL_MACHINE` pseudo-handle (`0x80000002`).
-    pub const HKEY_LOCAL_MACHINE: HKey = 0x8000_0002_usize as HKey;
+    /// Predefined `HKEY_LOCAL_MACHINE` pseudo-handle (`((HKEY)(ULONG_PTR)((LONG)0x80000002))`).
+    /// Must be sign-extended to `0xFFFF_FFFF_8000_0002` on 64-bit Windows (`winreg.h`).
+    const HKEY_LOCAL_MACHINE_BITS: usize = (0x8000_0002_u32 as i32 as isize) as usize;
+    pub const HKEY_LOCAL_MACHINE: HKey = HKEY_LOCAL_MACHINE_BITS as HKey;
+
+    #[cfg(target_arch = "x86_64")]
+    const _: () = {
+        assert!(HKEY_LOCAL_MACHINE_BITS == 0xFFFF_FFFF_8000_0002);
+    };
 
     // --- WinHTTP constants ---
     pub const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
