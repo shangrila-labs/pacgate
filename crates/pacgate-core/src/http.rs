@@ -757,6 +757,15 @@ pub fn strip_hop_by_hop_headers(headers: &[HttpHeader]) -> Vec<HttpHeader> {
         .iter()
         .filter(|h| {
             let lower = h.name.to_ascii_lowercase();
+            // Never allow `Connection` to strip message-framing or authority headers
+            // (RFC 9110 §7.6.1 anti-smuggling invariant).
+            let is_protected_framing = matches!(
+                lower.as_str(),
+                "content-length" | "transfer-encoding" | "host"
+            );
+            if is_protected_framing {
+                return true;
+            }
             let is_fixed_hop = matches!(
                 lower.as_str(),
                 "connection"
@@ -966,15 +975,22 @@ mod tests {
     fn strips_hop_by_hop_and_connection_named_headers() {
         let headers = vec![
             HttpHeader::new("Host", b"example.com"),
-            HttpHeader::new("Connection", b"keep-alive, X-Custom-Hop"),
+            HttpHeader::new(
+                "Connection",
+                b"keep-alive, X-Custom-Hop, Content-Length, Transfer-Encoding, Host",
+            ),
             HttpHeader::new("X-Custom-Hop", b"drop-me"),
+            HttpHeader::new("Content-Length", b"40"),
+            HttpHeader::new("Transfer-Encoding", b"chunked"),
             HttpHeader::new("Proxy-Authorization", b"Basic dXNlcjpwYXNz"),
             HttpHeader::new("User-Agent", b"curl/8.22"),
         ];
         let cleaned = strip_hop_by_hop_headers(&headers);
-        assert_eq!(cleaned.len(), 2);
-        assert_eq!(cleaned[0].name, "Host");
-        assert_eq!(cleaned[1].name, "User-Agent");
+        let names: Vec<&str> = cleaned.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Host", "Content-Length", "Transfer-Encoding", "User-Agent"]
+        );
     }
 
     #[test]
