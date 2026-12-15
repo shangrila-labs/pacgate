@@ -203,9 +203,9 @@ impl Drop for RunningProxy {
     }
 }
 
-fn start_test_proxy(
+fn start_test_proxy<P: PacResolver + 'static>(
     config: ProxyConfig,
-    pac: MockPac,
+    pac: P,
     dns: MockDns,
     auth: MockAuth,
     dialer: MapDialer,
@@ -1312,4 +1312,82 @@ fn active_streaming_upload_survives_past_handshake_timeout_and_preserves_framing
     assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_str}");
     assert!(resp_str.ends_with("streamed"), "{resp_str}");
     t_origin.join().unwrap();
+}
+
+#[test]
+fn uses_refreshed_pac_hops_when_stale_proxy_fails() {
+    struct SwitchingPac {
+        refresh_calls: Arc<AtomicUsize>,
+    }
+
+    impl PacResolver for SwitchingPac {
+        fn resolve(&self, _url: &str, force_refresh: bool) -> Result<PacResolution, PacError> {
+            if force_refresh {
+                self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(PacResolution {
+                    hops: vec![ProxyHop::HttpProxy {
+                        host: "fresh-swg.corp.example".to_owned(),
+                        port: 8080,
+                    }],
+                    source: PacSource::PacScript,
+                })
+            } else {
+                Ok(PacResolution {
+                    hops: vec![ProxyHop::HttpProxy {
+                        host: "stale-swg.corp.example".to_owned(),
+                        port: 8080,
+                    }],
+                    source: PacSource::PacScript,
+                })
+            }
+        }
+
+        fn describe_config(&self) -> Result<IeProxySnapshot, PacError> {
+            Ok(IeProxySnapshot {
+                auto_detect: false,
+                auto_config_url: Some("http://proxy.example/pac".to_owned()),
+                static_proxy: None,
+                static_bypass: None,
+            })
+        }
+    }
+
+    let fresh_swg = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fresh_addr = fresh_swg.local_addr().unwrap();
+
+    let t_swg = thread::spawn(move || {
+        let (mut s, _) = fresh_swg.accept().unwrap();
+        let h = read_head(&mut s, 8192).unwrap();
+        assert!(
+            String::from_utf8_lossy(&h.head)
+                .starts_with("GET http://example.com/fresh HTTP/1.1\r\n")
+        );
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nrefreshed")
+            .unwrap();
+    });
+
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let proxy = start_test_proxy(
+        ProxyConfig::default(),
+        SwitchingPac {
+            refresh_calls: Arc::clone(&refresh_calls),
+        },
+        MockDns::new(&[], Arc::new(AtomicUsize::new(0))),
+        MockAuth {
+            mode: MockAuthMode::NoCredentials,
+            calls: Arc::new(AtomicUsize::new(0)),
+            spns: Arc::new(Mutex::new(Vec::new())),
+        },
+        // Only fresh-swg.corp.example is reachable; stale-swg.corp.example refuses connection.
+        MapDialer::new(&[("fresh-swg.corp.example", 8080, fresh_addr)]),
+    );
+
+    let resp = send_raw_and_read_all(
+        proxy.addr,
+        b"GET http://example.com/fresh HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+    assert!(resp.ends_with("refreshed"), "{resp}");
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+    t_swg.join().unwrap();
 }
