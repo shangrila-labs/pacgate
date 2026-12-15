@@ -1269,8 +1269,8 @@ fn has_expect_100_continue(headers: &[HttpHeader]) -> bool {
 /// Reads upstream response head(s), forwarding any informational `1xx` responses
 /// (such as `100 Continue` or `103 Early Hints`) to `client` while preserving leftover
 /// bytes, until a final `>= 200` response arrives.
-fn read_final_response_head(
-    upstream: &mut TcpStream,
+fn read_final_response_head<R: Read>(
+    upstream: &mut R,
     client: &mut TcpStream,
     max_header_bytes: usize,
     req_method: HttpMethod,
@@ -1313,6 +1313,10 @@ fn read_final_response_head(
 /// Concurrently streams an unbuffered client request body to `upstream` while monitoring
 /// `upstream` for interim `1xx` responses (e.g. `100 Continue`) or early final responses
 /// (e.g. an immediate `407` before the proxy finishes reading a large upload).
+///
+/// While request body bytes are actively flowing, upstream response reads do not time out
+/// on `handshake_timeout`; `handshake_timeout` is enforced as an idle timeout during the
+/// upload and as the response-wait timeout once the upload finishes.
 #[allow(clippy::too_many_arguments)]
 fn stream_upload_and_read_final_response(
     client: &mut TcpStream,
@@ -1325,6 +1329,8 @@ fn stream_upload_and_read_final_response(
     handshake_timeout: Duration,
     head_len: u64,
 ) -> Result<(u64, ParsedResponse, Vec<u8>), (&'static str, String)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     let mut client_reader = client
         .try_clone()
         .map_err(|e| ("body-relay-failed", e.to_string()))?;
@@ -1332,19 +1338,29 @@ fn stream_upload_and_read_final_response(
         .try_clone()
         .map_err(|e| ("body-relay-failed", e.to_string()))?;
 
+    let started = Instant::now();
     let stop_upload = AtomicBool::new(false);
     let upload_done = AtomicBool::new(false);
-    let _ = client_reader.set_read_timeout(Some(UPLOAD_POLL_TIMEOUT));
+    let last_activity_ms = AtomicU64::new(0);
+    let poll_timeout = UPLOAD_POLL_TIMEOUT
+        .min(handshake_timeout)
+        .max(Duration::from_millis(10));
+    let _ = client_reader.set_read_timeout(Some(poll_timeout));
     let _ = upstream_writer.set_write_timeout(Some(handshake_timeout));
+    let _ = upstream.set_read_timeout(Some(poll_timeout));
 
     let (upload_res, resp_res) = std::thread::scope(|s| {
         let stop_ref = &stop_upload;
         let done_ref = &upload_done;
+        let activity_ref = &last_activity_ms;
         let uploader = s.spawn(move || {
             let mut cancel_reader = CancellableReader {
                 inner: &mut client_reader,
                 stop: stop_ref,
-                deadline: Instant::now() + handshake_timeout,
+                last_activity_ms: activity_ref,
+                started,
+                idle_timeout: handshake_timeout,
+                idle_deadline: Instant::now() + handshake_timeout,
             };
             let res = match framing {
                 BodyFraming::None | BodyFraming::UntilEof => Ok(0u64),
@@ -1361,17 +1377,30 @@ fn stream_upload_and_read_final_response(
                     None,
                 ),
             };
-            done_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+            done_ref.store(true, Ordering::SeqCst);
             res
         });
 
-        let resp_res =
-            read_final_response_head(upstream, client, max_header_bytes, req_method, is_connect);
+        let mut upstream_reader = UploadAwareReader {
+            inner: upstream,
+            upload_done: &upload_done,
+            last_activity_ms: &last_activity_ms,
+            started,
+            idle_timeout: handshake_timeout,
+            post_upload_deadline: None,
+        };
+        let resp_res = read_final_response_head(
+            &mut upstream_reader,
+            client,
+            max_header_bytes,
+            req_method,
+            is_connect,
+        );
         // Once a final response head arrives (especially an early 407 or error), signal the
         // uploader thread to exit cleanly; if it is still blocked writing to upstream, shut
         // down the upstream write-half so it unblocks immediately.
-        stop_upload.store(true, std::sync::atomic::Ordering::SeqCst);
-        if !upload_done.load(std::sync::atomic::Ordering::SeqCst) {
+        stop_upload.store(true, Ordering::SeqCst);
+        if !upload_done.load(Ordering::SeqCst) {
             let _ = upstream.shutdown(Shutdown::Write);
         }
         let upload_res = uploader
@@ -1380,8 +1409,9 @@ fn stream_upload_and_read_final_response(
         (upload_res, resp_res)
     });
 
-    // Restore original client read timeout after scoped upload completes.
+    // Restore original socket read timeouts after scoped upload completes.
     let _ = client.set_read_timeout(Some(handshake_timeout));
+    let _ = upstream.set_read_timeout(Some(handshake_timeout));
 
     match resp_res {
         Ok((parsed, leftover)) => {
@@ -1398,34 +1428,119 @@ fn stream_upload_and_read_final_response(
     }
 }
 
-/// Reader wrapper that polls a cancellation flag on short read timeouts so an uploader
-/// thread exits promptly when upstream returns an early `407` or error response.
+/// Reader wrapper that polls a cancellation flag on short read timeouts and resets its
+/// idle deadline as client upload bytes arrive.
 struct CancellableReader<'a> {
     inner: &'a mut TcpStream,
     stop: &'a AtomicBool,
-    deadline: Instant,
+    last_activity_ms: &'a std::sync::atomic::AtomicU64,
+    started: Instant,
+    idle_timeout: Duration,
+    idle_deadline: Instant,
 }
 
 impl Read for CancellableReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering;
+
         loop {
-            if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.stop.load(Ordering::Relaxed) {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "upload cancelled by early upstream response",
                 ));
             }
             match self.inner.read(buf) {
-                Ok(n) => return Ok(n),
+                Ok(n) => {
+                    if n > 0 {
+                        let now = Instant::now();
+                        self.idle_deadline = now + self.idle_timeout;
+                        let elapsed_ms =
+                            u64::try_from(now.saturating_duration_since(self.started).as_millis())
+                                .unwrap_or(u64::MAX);
+                        self.last_activity_ms.store(elapsed_ms, Ordering::Relaxed);
+                    }
+                    return Ok(n);
+                }
                 Err(err)
                     if err.kind() == io::ErrorKind::WouldBlock
                         || err.kind() == io::ErrorKind::TimedOut =>
                 {
-                    if Instant::now() >= self.deadline {
+                    if Instant::now() >= self.idle_deadline {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "client body read timeout",
                         ));
+                    }
+                    continue;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+/// Upstream response reader that stays alive while the concurrent request body upload is
+/// actively making progress, enforcing `idle_timeout` only on upload stalls or after the
+/// upload completes.
+struct UploadAwareReader<'a> {
+    inner: &'a mut TcpStream,
+    upload_done: &'a AtomicBool,
+    last_activity_ms: &'a std::sync::atomic::AtomicU64,
+    started: Instant,
+    idle_timeout: Duration,
+    post_upload_deadline: Option<Instant>,
+}
+
+impl Read for UploadAwareReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering;
+
+        loop {
+            match self.inner.read(buf) {
+                Ok(n) => {
+                    if n > 0 {
+                        let now = Instant::now();
+                        let elapsed_ms =
+                            u64::try_from(now.saturating_duration_since(self.started).as_millis())
+                                .unwrap_or(u64::MAX);
+                        self.last_activity_ms.store(elapsed_ms, Ordering::Relaxed);
+                        if self.post_upload_deadline.is_some() {
+                            self.post_upload_deadline = Some(now + self.idle_timeout);
+                        }
+                    }
+                    return Ok(n);
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut =>
+                {
+                    let now = Instant::now();
+                    if self.upload_done.load(Ordering::SeqCst) {
+                        let deadline = *self
+                            .post_upload_deadline
+                            .get_or_insert_with(|| now + self.idle_timeout);
+                        if now >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "upstream response timeout after upload",
+                            ));
+                        }
+                    } else {
+                        let now_ms =
+                            u64::try_from(now.saturating_duration_since(self.started).as_millis())
+                                .unwrap_or(u64::MAX);
+                        let last_ms = self.last_activity_ms.load(Ordering::Relaxed);
+                        let idle_ms = now_ms.saturating_sub(last_ms);
+                        let cap_ms =
+                            u64::try_from(self.idle_timeout.as_millis()).unwrap_or(u64::MAX);
+                        if idle_ms >= cap_ms {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "upload stalled before upstream response",
+                            ));
+                        }
                     }
                     continue;
                 }
