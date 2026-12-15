@@ -293,7 +293,8 @@ pub fn normalize_dns_name(host: &str) -> Option<String> {
 }
 
 /// Returns `true` if the requested destination target is a forbidden loopback or
-/// unspecified address (SSRF / proxy self-loop guard).
+/// unspecified address (SSRF / proxy self-loop guard), including alternate `inet_aton`
+/// numeric IPv4 representations (`127.1`, `2130706433`, `0x7f000001`, `0177.0.0.1`).
 #[must_use]
 pub fn is_forbidden_target_host(host: &str) -> bool {
     let trimmed = host.trim();
@@ -305,6 +306,10 @@ pub fn is_forbidden_target_host(host: &str) -> bool {
         return is_forbidden_ip(ip);
     }
 
+    if let Some(v4) = parse_noncanonical_ipv4(trimmed) {
+        return is_forbidden_ip(IpAddr::V4(v4));
+    }
+
     let lower = trimmed
         .strip_suffix('.')
         .unwrap_or(trimmed)
@@ -312,7 +317,9 @@ pub fn is_forbidden_target_host(host: &str) -> bool {
     lower == "localhost" || lower.ends_with(".localhost")
 }
 
-fn is_forbidden_ip(ip: IpAddr) -> bool {
+/// Returns `true` if `ip` is loopback, unspecified, or an IPv4-mapped loopback/unspecified address.
+#[must_use]
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
         IpAddr::V6(v6) => {
@@ -323,6 +330,68 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
                     .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
         }
     }
+}
+
+/// Parses BSD/POSIX `inet_aton`-style alternate numeric IPv4 hostnames (1–4 dot-separated
+/// decimal, `0`-prefixed octal, or `0x`-prefixed hex parts).
+fn parse_noncanonical_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals = [0u64; 4];
+    for (idx, part) in parts.iter().enumerate() {
+        let v = parse_inet_aton_part(part)?;
+        if let Some(slot) = vals.get_mut(idx) {
+            *slot = v;
+        }
+    }
+    let [a, b, c, d] = vals;
+    let combined: u32 = match parts.len() {
+        1 => u32::try_from(a).ok()?,
+        2 => {
+            if a > 0xff || b > 0x00ff_ffff {
+                return None;
+            }
+            ((a as u32) << 24) | (b as u32)
+        }
+        3 => {
+            if a > 0xff || b > 0xff || c > 0xffff {
+                return None;
+            }
+            ((a as u32) << 24) | ((b as u32) << 16) | (c as u32)
+        }
+        4 => {
+            if a > 0xff || b > 0xff || c > 0xff || d > 0xff {
+                return None;
+            }
+            ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | (d as u32)
+        }
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(combined))
+}
+
+fn parse_inet_aton_part(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    if part.starts_with('0') && part.len() > 1 {
+        if !part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return None;
+        }
+        return u64::from_str_radix(part, 8).ok();
+    }
+    if !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u64>().ok()
 }
 
 #[cfg(test)]
@@ -410,6 +479,14 @@ mod tests {
         assert!(is_forbidden_target_host("localhost"));
         assert!(is_forbidden_target_host("LOCALHOST."));
         assert!(is_forbidden_target_host("api.localhost"));
+        // Alternate inet_aton numeric loopback/unspecified forms
+        assert!(is_forbidden_target_host("127.1"));
+        assert!(is_forbidden_target_host("127.0.1"));
+        assert!(is_forbidden_target_host("2130706433"));
+        assert!(is_forbidden_target_host("0x7f000001"));
+        assert!(is_forbidden_target_host("0177.0.0.1"));
+        assert!(is_forbidden_target_host("0"));
+        assert!(is_forbidden_target_host("0x0"));
 
         assert!(!is_forbidden_target_host("github.com"));
         assert!(!is_forbidden_target_host("mel.finances.gouv.fr"));
