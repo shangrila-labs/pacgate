@@ -23,6 +23,8 @@ pub mod server;
 pub mod traits;
 pub mod tunnel;
 
+pub use pacgate_secret::{SecretBytes, SecretString};
+
 /// Canonical application name.
 pub const APP_NAME: &str = "pacgate";
 

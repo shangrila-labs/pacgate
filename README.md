@@ -42,6 +42,30 @@ pre-commit run gitleaks
 - **Dependabot (`.github/dependabot.yml`):** Weekly grouped minor/patch updates with a 7-day cooldown across `cargo`, `github-actions`, and `pre-commit` (auto-merge disabled).
 - **Releases:** Managed by `release-please` (`0.1.0` initial release, `bump-minor-pre-major: true`, signed via org GitHub App using `vars.RELEASE_PLEASE_APP_CLIENT_ID` and `secrets.RELEASE_PLEASE_APP_PRIVATE_KEY`). Published releases attach an unsigned Windows CI `pacgate-x86_64-pc-windows-msvc.exe`, `pacgate.cdx.json`, and `SHA256SUMS.txt` for pilot testing and hash verification against internally signed enterprise builds.
 
+## Usage & CLI
+
+```powershell
+# Run local loopback proxy on 127.0.0.1:3128 (follows live Windows PAC verbatim)
+pacgate.exe
+
+# Run single-shot diagnostics (HKLM locks, WinHTTP IE config, PAC, CNAME, Kerberos SSPI)
+pacgate.exe --diagnose https://github.com/ https://ghcr.io/
+
+# Check routing, CNAME canonicalization, and optional proxy pinning for one URL
+pacgate.exe --check-url https://github.com/
+
+# Optional opt-in upstream proxy pinning (DNS suffixes and/or IP/CIDR)
+pacgate.exe --allowed-proxies ".corp.example,10.0.0.0/8"
+
+# Pilot opt-in off-VPN DIRECT fallback (rejected if locked fail-closed by HKLM GPO)
+pacgate.exe --allow-direct-off-vpn --log-stderr
+```
+
+## Documentation
+
+- [`docs/security-anssi.md`](docs/security-anssi.md) — ANSSI-PA-074 v1.0, ANSSI-PA-066, ANSSI-PG-040, and ANSSI-PA-054 security traceability matrix
+- [`docs/bercy-deployment.md`](docs/bercy-deployment.md) — Enterprise Windows 11 + WSL2 (`consomme`) deployment, GPO `.reg` templates, offline code signing, and workstation acceptance checklist
+
 ## Repository Structure
 
 - `.cargo/` — Target build configuration (`x86_64-pc-windows-msvc` static CRT linking)
@@ -49,7 +73,8 @@ pre-commit run gitleaks
 - `crates/pacgate-secret/` — Volatile zeroization primitives for sensitive in-memory buffers
 - `crates/pacgate-core/` — `#![forbid(unsafe_code)]` proxy engine, protocol parsers, policy, and traits
 - `crates/pacgate-win32/` — Isolated zero-dependency Win32 FFI boundary (`winhttp`, `dnsapi`, `secur32`, `advapi32`, `kernel32`)
-- `src/` — `#![forbid(unsafe_code)]` `pacgate` console binary entrypoint
+- `src/` — `#![forbid(unsafe_code)]` `pacgate` console binary entrypoint (`cli`, `diagnose`, `logfile`, `main`)
+- `docs/` — Security traceability and enterprise deployment documentation
 - `private/` — Gitignored local directory for sensitive audit evidence, workstation diagnostics, and derived files (created on demand; never committed)
 
 ## License
