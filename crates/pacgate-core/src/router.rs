@@ -291,9 +291,12 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
             }
         };
 
+        let mut queue: std::collections::VecDeque<ProxyHop> = hops.into();
+        let mut failed_proxies: Vec<(String, u16)> = Vec::new();
+        let mut refreshed_pac = false;
         let mut last_connect_err: Option<String> = None;
 
-        for hop in hops {
+        while let Some(hop) = queue.pop_front() {
             match hop {
                 ProxyHop::Direct => {
                     match self.handle_direct(
@@ -326,8 +329,62 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
                         Err(HopOutcome::ConnectFailed(msg)) => {
                             self.cname_cache.invalidate_all();
                             self.auth_cache.invalidate_all();
-                            let _ = self.pac.resolve(&pac_url, true);
                             last_connect_err = Some(msg);
+                            failed_proxies.push((host.to_ascii_lowercase(), port));
+                            if !refreshed_pac {
+                                refreshed_pac = true;
+                                match self.pac.resolve(&pac_url, true) {
+                                    Ok(res) => {
+                                        let fresh = if res.hops.is_empty() {
+                                            vec![ProxyHop::Direct]
+                                        } else {
+                                            res.hops
+                                        };
+                                        queue = fresh
+                                            .into_iter()
+                                            .filter(|h| {
+                                                !matches!(
+                                                    h,
+                                                    ProxyHop::HttpProxy {
+                                                        host: h_host,
+                                                        port: h_port
+                                                    } if failed_proxies.iter().any(|(fh, fp)| {
+                                                        *fp == *h_port
+                                                            && fh.eq_ignore_ascii_case(h_host)
+                                                    })
+                                                )
+                                            })
+                                            .collect();
+                                    }
+                                    Err(PacError::Unreachable { .. }) => {
+                                        match self.config.off_vpn_policy {
+                                            OffVpnPolicy::FailClosed => {
+                                                let _ = write_tcp_error_response(
+                                                    &mut client,
+                                                    503,
+                                                    "Service Unavailable",
+                                                    Some("pac-unreachable"),
+                                                );
+                                                self.log_error(
+                                                    conn_id,
+                                                    method_str,
+                                                    &target_authority,
+                                                    503,
+                                                    "pac-unreachable",
+                                                    started,
+                                                );
+                                                return;
+                                            }
+                                            OffVpnPolicy::Direct => {
+                                                queue = std::collections::VecDeque::from([
+                                                    ProxyHop::Direct,
+                                                ]);
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
                         }
                         Err(HopOutcome::Responded) => return,
                     }
