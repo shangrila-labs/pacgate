@@ -1,0 +1,16 @@
+[package]
+name = "pacgate-win32"
+version = "0.0.0"
+description = "Isolated Win32 FFI adapters (WinHTTP PAC, DNS CNAME, SSPI Kerberos, HKLM policy) for pacgate."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+pacgate-core = { path = "../pacgate-core" }
+pacgate-secret = { path = "../pacgate-secret" }
+
+[lints]
+workspace = true
