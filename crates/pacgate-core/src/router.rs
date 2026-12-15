@@ -382,7 +382,40 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
                                             }
                                         }
                                     }
-                                    Err(_) => {}
+                                    Err(PacError::UnsupportedProxyScheme(_)) => {
+                                        let _ = write_tcp_error_response(
+                                            &mut client,
+                                            502,
+                                            "Bad Gateway",
+                                            Some("unsupported-proxy-scheme"),
+                                        );
+                                        self.log_error(
+                                            conn_id,
+                                            method_str,
+                                            &target_authority,
+                                            502,
+                                            "unsupported-proxy-scheme",
+                                            started,
+                                        );
+                                        return;
+                                    }
+                                    Err(err) => {
+                                        let _ = write_tcp_error_response(
+                                            &mut client,
+                                            502,
+                                            "Bad Gateway",
+                                            Some("pac-error"),
+                                        );
+                                        self.log_error(
+                                            conn_id,
+                                            method_str,
+                                            &target_authority,
+                                            502,
+                                            &err.to_string(),
+                                            started,
+                                        );
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -571,20 +604,39 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
                 }
             };
 
-        let bytes_out =
-            relay_http_response(client, &mut upstream, &parsed_resp, &resp_leftover).unwrap_or(0);
-        self.log_transaction(
-            conn_id,
-            req,
-            "DIRECT",
-            "-",
-            parsed_resp.status,
-            bytes_in,
-            bytes_out,
-            started,
-        );
-        graceful_shutdown_client(client);
-        Ok(())
+        match relay_http_response(
+            client,
+            &mut upstream,
+            &parsed_resp,
+            &resp_leftover,
+            &req.version,
+        ) {
+            Ok(bytes_out) => {
+                self.log_transaction(
+                    conn_id,
+                    req,
+                    "DIRECT",
+                    "-",
+                    parsed_resp.status,
+                    bytes_in,
+                    bytes_out,
+                    started,
+                );
+                graceful_shutdown_client(client);
+                Ok(())
+            }
+            Err(err) => {
+                self.log_error(
+                    conn_id,
+                    req.method.as_str(),
+                    &req.target.authority(),
+                    parsed_resp.status,
+                    &format!("response-body-relay-failed: {err}"),
+                    started,
+                );
+                Err(HopOutcome::Responded)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -623,6 +675,52 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
         }
 
         let is_literal_ip = parse_literal_ip(proxy_host).is_some();
+
+        // When proxy pinning is configured, also enforce post-CNAME pinning for all DNS proxies
+        // before connecting, even if the proxy does not require Kerberos authentication.
+        if !self.config.allowed_proxies.is_empty() && !is_literal_ip {
+            match self.cname_cache.canonicalize(proxy_host) {
+                Ok(CanonicalHost::DnsName(canon_host)) => {
+                    if !is_proxy_allowed(&canon_host, &self.config.allowed_proxies) {
+                        let _ = write_tcp_error_response(
+                            client,
+                            403,
+                            "Forbidden",
+                            Some("proxy-not-allowed"),
+                        );
+                        self.logger.log(
+                            LogLevel::Warn,
+                            "proxy_pin_rejected_post_cname",
+                            &[
+                                ("conn", &conn_id.to_string()),
+                                ("proxy", &hop_label),
+                                ("canonical", &canon_host),
+                                ("target", &req.target.authority()),
+                            ],
+                        );
+                        return Err(HopOutcome::Responded);
+                    }
+                }
+                Ok(CanonicalHost::LiteralIp(_)) => {}
+                Err(err) => {
+                    let _ = write_tcp_error_response(
+                        client,
+                        502,
+                        "Bad Gateway",
+                        Some("dns-cname-failed"),
+                    );
+                    self.log_error(
+                        conn_id,
+                        req.method.as_str(),
+                        &req.target.authority(),
+                        502,
+                        &err.to_string(),
+                        started,
+                    );
+                    return Err(HopOutcome::Responded);
+                }
+            }
+        }
 
         let mut upstream = self
             .dialer
@@ -1085,21 +1183,39 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
 
             // Plain HTTP response or non-2xx CONNECT error (e.g., 403 URLBlocked): relay cleanly
             // and NEVER fall back to DIRECT.
-            let bytes_out =
-                relay_http_response(client, &mut upstream, &parsed_resp, &resp_leftover)
-                    .unwrap_or(0);
-            self.log_transaction(
-                conn_id,
-                req,
-                &hop_label,
-                &spn_host_for_log,
-                parsed_resp.status,
-                bytes_in,
-                bytes_out,
-                started,
-            );
-            graceful_shutdown_client(client);
-            return Ok(());
+            match relay_http_response(
+                client,
+                &mut upstream,
+                &parsed_resp,
+                &resp_leftover,
+                &req.version,
+            ) {
+                Ok(bytes_out) => {
+                    self.log_transaction(
+                        conn_id,
+                        req,
+                        &hop_label,
+                        &spn_host_for_log,
+                        parsed_resp.status,
+                        bytes_in,
+                        bytes_out,
+                        started,
+                    );
+                    graceful_shutdown_client(client);
+                    return Ok(());
+                }
+                Err(err) => {
+                    self.log_error(
+                        conn_id,
+                        req.method.as_str(),
+                        &req.target.authority(),
+                        parsed_resp.status,
+                        &format!("response-body-relay-failed: {err}"),
+                        started,
+                    );
+                    return Err(HopOutcome::Responded);
+                }
+            }
         }
     }
 
@@ -1434,6 +1550,7 @@ fn stream_upload_and_read_final_response(
                     client_leftover,
                     &mut upstream_writer,
                     None,
+                    false,
                 ),
             };
             done_ref.store(true, Ordering::SeqCst);
@@ -1718,7 +1835,7 @@ fn forward_request_body(
     match framing {
         BodyFraming::None => Ok(0),
         BodyFraming::ContentLength(len) => copy_exact_bytes(client, leftover, upstream, len),
-        BodyFraming::Chunked => relay_chunked_body(client, leftover, upstream, None),
+        BodyFraming::Chunked => relay_chunked_body(client, leftover, upstream, None, false),
         BodyFraming::UntilEof => Ok(0),
     }
 }
@@ -1728,18 +1845,40 @@ fn relay_http_response(
     upstream: &mut TcpStream,
     resp: &ParsedResponse,
     leftover: &[u8],
+    client_version: &str,
 ) -> io::Result<u64> {
+    let client_is_http10 = client_version.eq_ignore_ascii_case("HTTP/1.0");
+    let dechunk_for_http10 = client_is_http10 && matches!(resp.framing, BodyFraming::Chunked);
+    let chunk_until_eof_for_http11 =
+        !client_is_http10 && matches!(resp.framing, BodyFraming::UntilEof);
+
+    let out_version = if client_is_http10 {
+        "HTTP/1.0"
+    } else if chunk_until_eof_for_http11 {
+        "HTTP/1.1"
+    } else {
+        resp.version.as_str()
+    };
+
     let mut head_out = Vec::with_capacity(512);
     let _ = write!(
         head_out,
         "{} {} {}\r\n",
-        resp.version, resp.status, resp.reason
+        out_version, resp.status, resp.reason
     );
     for h in strip_hop_by_hop_headers(&resp.headers) {
+        if (dechunk_for_http10 || chunk_until_eof_for_http11)
+            && h.name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
         head_out.extend_from_slice(h.name.as_bytes());
         head_out.extend_from_slice(b": ");
         head_out.extend_from_slice(&h.value);
         head_out.extend_from_slice(b"\r\n");
+    }
+    if chunk_until_eof_for_http11 {
+        head_out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
     }
     head_out.extend_from_slice(b"Connection: close\r\n\r\n");
     client.write_all(&head_out)?;
@@ -1747,7 +1886,12 @@ fn relay_http_response(
     let body_bytes = match resp.framing {
         BodyFraming::None => 0,
         BodyFraming::ContentLength(len) => copy_exact_bytes(upstream, leftover, client, len)?,
-        BodyFraming::Chunked => relay_chunked_body(upstream, leftover, client, None)?,
+        BodyFraming::Chunked => {
+            relay_chunked_body(upstream, leftover, client, None, dechunk_for_http10)?
+        }
+        BodyFraming::UntilEof if chunk_until_eof_for_http11 => {
+            copy_until_eof_chunked(upstream, leftover, client)?
+        }
         BodyFraming::UntilEof => copy_until_eof(upstream, leftover, client)?,
     };
     Ok((head_out.len() as u64).saturating_add(body_bytes))
@@ -1772,7 +1916,13 @@ fn drain_response_body(
             Ok(())
         }
         BodyFraming::Chunked => {
-            let _ = relay_chunked_body(upstream, leftover, &mut sink, Some(MAX_407_DRAIN_BYTES))?;
+            let _ = relay_chunked_body(
+                upstream,
+                leftover,
+                &mut sink,
+                Some(MAX_407_DRAIN_BYTES),
+                false,
+            )?;
             Ok(())
         }
     }
@@ -1847,13 +1997,62 @@ fn copy_until_eof<R: Read, W: Write>(
     Ok(written)
 }
 
+/// Streams a close-delimited upstream body into HTTP/1.1 chunked encoding, emitting the
+/// terminating `0\r\n\r\n` chunk ONLY when upstream reaches a clean EOF so timeouts or
+/// resets are reliably detected as incomplete bodies by the HTTP/1.1 client.
+fn copy_until_eof_chunked<R: Read, W: Write>(
+    reader: &mut R,
+    leftover: &[u8],
+    writer: &mut W,
+) -> io::Result<u64> {
+    let mut written: u64 = 0;
+    if !leftover.is_empty() {
+        let hdr = format!("{:x}\r\n", leftover.len());
+        writer.write_all(hdr.as_bytes())?;
+        writer.write_all(leftover)?;
+        writer.write_all(b"\r\n")?;
+        written = written
+            .saturating_add(hdr.len() as u64)
+            .saturating_add(leftover.len() as u64)
+            .saturating_add(2);
+    }
+    let mut buf = [0u8; STREAM_BUF_BYTES];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                writer.write_all(b"0\r\n\r\n")?;
+                written = written.saturating_add(5);
+                break;
+            }
+            Ok(n) => {
+                if let Some(data) = buf.get(..n) {
+                    let hdr = format!("{n:x}\r\n");
+                    writer.write_all(hdr.as_bytes())?;
+                    writer.write_all(data)?;
+                    writer.write_all(b"\r\n")?;
+                    written = written
+                        .saturating_add(hdr.len() as u64)
+                        .saturating_add(n as u64)
+                        .saturating_add(2);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(written)
+}
+
 /// Streams an HTTP/1.1 `Transfer-Encoding: chunked` body while validating chunk framing
 /// and enforcing an optional incremental `max_bytes` budget during consumption.
+/// When `dechunk` is `true`, strips chunk framing/trailers and writes raw payload bytes
+/// (used for HTTP/1.0 clients).
 fn relay_chunked_body<R: Read, W: Write>(
     reader: &mut R,
     leftover: &[u8],
     writer: &mut W,
     max_bytes: Option<u64>,
+    dechunk: bool,
 ) -> io::Result<u64> {
     let mut chained = PrefixedReader::new(leftover, reader);
     let mut total: u64 = 0;
@@ -1887,10 +2086,12 @@ fn relay_chunked_body<R: Read, W: Write>(
                 "chunked body exceeds byte cap",
             ));
         }
-        writer.write_all(&size_line)?;
+        if !dechunk {
+            writer.write_all(&size_line)?;
+        }
 
         if chunk_len == 0 {
-            // Forward optional trailers until empty CRLF line (bounded).
+            // Read optional trailers until empty CRLF line (bounded).
             let mut trailer_bytes: usize = 0;
             loop {
                 let line = read_crlf_line(&mut chained, MAX_CHUNK_LINE_BYTES)?;
@@ -1910,7 +2111,9 @@ fn relay_chunked_body<R: Read, W: Write>(
                         "chunked body exceeds byte cap",
                     ));
                 }
-                writer.write_all(&line)?;
+                if !dechunk {
+                    writer.write_all(&line)?;
+                }
                 if line == b"\r\n" {
                     break;
                 }
@@ -1938,7 +2141,9 @@ fn relay_chunked_body<R: Read, W: Write>(
                 "chunked body exceeds byte cap",
             ));
         }
-        writer.write_all(&crlf)?;
+        if !dechunk {
+            writer.write_all(&crlf)?;
+        }
     }
 
     Ok(total)

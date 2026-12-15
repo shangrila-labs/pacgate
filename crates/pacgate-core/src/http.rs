@@ -23,10 +23,13 @@ pub struct HeadRead {
 pub fn read_head<R: Read>(reader: &mut R, max_bytes: usize) -> Result<HeadRead, ParseError> {
     let mut buf = Vec::with_capacity(max_bytes.min(4096));
     let mut chunk = [0u8; 4096];
+    let mut scanned = 0usize;
 
     loop {
-        if let Some(end_idx) = find_header_end(&buf) {
-            let split_at = end_idx.saturating_add(4);
+        if let Some(tail) = buf.get(scanned..)
+            && let Some(rel_idx) = find_header_end(tail)
+        {
+            let split_at = scanned.saturating_add(rel_idx).saturating_add(4);
             if split_at > max_bytes {
                 return Err(ParseError::HeadersTooLarge { limit: max_bytes });
             }
@@ -36,6 +39,7 @@ pub fn read_head<R: Read>(reader: &mut R, max_bytes: usize) -> Result<HeadRead, 
                 leftover,
             });
         }
+        scanned = buf.len().saturating_sub(3);
         if buf.len() >= max_bytes {
             return Err(ParseError::HeadersTooLarge { limit: max_bytes });
         }
@@ -892,6 +896,30 @@ mod tests {
         assert_eq!(
             read_head(&mut oversized, 64),
             Err(ParseError::HeadersTooLarge { limit: 64 })
+        );
+
+        // One-byte-at-a-time fragmented reads spanning `\r\n\r\n` and oversized limit.
+        struct OneByteReader<'a>(&'a [u8]);
+        impl std::io::Read for OneByteReader<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() || dst.is_empty() {
+                    return Ok(0);
+                }
+                dst[0] = self.0[0];
+                self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
+        let mut frag = OneByteReader(b"GET http://a/ HTTP/1.1\r\nHost: a\r\n\r\nBODY");
+        let frag_res = read_head(&mut frag, 1024).expect("fragmented head read");
+        assert_eq!(frag_res.head, b"GET http://a/ HTTP/1.1\r\nHost: a\r\n\r\n");
+        assert!(frag_res.leftover.is_empty());
+
+        let huge = vec![b'B'; 65_536];
+        let mut frag_big = OneByteReader(&huge);
+        assert_eq!(
+            read_head(&mut frag_big, 65_536),
+            Err(ParseError::HeadersTooLarge { limit: 65_536 })
         );
     }
 
