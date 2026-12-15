@@ -103,3 +103,51 @@ pub trait PolicyStore: Send + Sync {
     /// Loads policy overrides if the HKLM policy key exists, or `Ok(None)` if absent.
     fn load_hklm_policy(&self) -> Result<Option<HklmPolicyOverrides>, PolicyError>;
 }
+
+/// Establishes outbound TCP connections (abstracted so integration tests can route synthetic
+/// corporate hostnames and literal IPs to loopback mocks without mutating `/etc/hosts`).
+pub trait Dialer: Send + Sync {
+    fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<std::net::TcpStream>;
+}
+
+/// Production TCP dialer using standard OS socket resolution and bounded connect timeout.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemDialer;
+
+impl Dialer for SystemDialer {
+    fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<std::net::TcpStream> {
+        use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+        use std::time::Instant;
+
+        let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("no resolved addresses for {host}:{port}"),
+            ));
+        }
+        let deadline = Instant::now() + timeout;
+        let mut last_err = std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout");
+        for addr in addrs {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match TcpStream::connect_timeout(&addr, remaining) {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
+    }
+}

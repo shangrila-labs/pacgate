@@ -8,15 +8,20 @@
 //! `pacgate-secret`, allowing this entire crate to enforce `#![forbid(unsafe_code)]`
 //! (ANSSI-PA-074 R10).
 
+pub mod auth_cache;
 pub mod auth_guard;
 pub mod base64;
+pub mod cname_cache;
 pub mod error;
 pub mod http;
 pub mod log;
 pub mod pac_parse;
 pub mod policy;
 pub mod proxy_pin;
+pub mod router;
+pub mod server;
 pub mod traits;
+pub mod tunnel;
 
 /// Canonical application name.
 pub const APP_NAME: &str = "pacgate";
