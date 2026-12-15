@@ -41,11 +41,12 @@ jobs:
             --sha256sums dist/SHA256SUMS.txt `
             --hash-file dist/pacgate-x86_64-pc-windows-msvc.exe
       - name: Upload release assets
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
         run: >
-          gh release upload "$TAG"
+          gh release upload "$env:TAG"
           dist/pacgate-x86_64-pc-windows-msvc.exe
           dist/pacgate.cdx.json
           dist/SHA256SUMS.txt

@@ -104,7 +104,7 @@ def write_sha256sums(files: list[Path], out_path: Path) -> None:
     for file_path in sorted(files, key=lambda p: p.name):
         digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
         lines.append(f"{digest}  {file_path.name}\n")
-    out_path.write_text("".join(lines), encoding="utf-8")
+    out_path.write_text("".join(lines), encoding="utf-8", newline="\n")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -118,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     metadata = load_cargo_metadata(args.metadata_file)
     bom = build_cyclonedx(metadata)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(bom, indent=2) + "\n", encoding="utf-8")
+    args.output.write_text(json.dumps(bom, indent=2) + "\n", encoding="utf-8", newline="\n")
 
     if args.sha256sums is not None:
         hash_targets = [args.output, *args.hash_file]

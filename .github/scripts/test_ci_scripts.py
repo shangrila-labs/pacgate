@@ -146,8 +146,10 @@ class SbomTests(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
             self.assertTrue(out_file.is_file())
-            sums = sums_file.read_text(encoding="utf-8")
-            self.assertIn("pacgate.cdx.json", sums)
+            self.assertNotIn(b"\r", out_file.read_bytes())
+            sums_bytes = sums_file.read_bytes()
+            self.assertNotIn(b"\r", sums_bytes)
+            self.assertIn("pacgate.cdx.json", sums_bytes.decode("utf-8"))
 
 
 class WindowsImportsTests(unittest.TestCase):
