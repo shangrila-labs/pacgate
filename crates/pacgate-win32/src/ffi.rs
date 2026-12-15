@@ -138,7 +138,7 @@ pub mod win {
 
     // --- WinHTTP constants ---
     pub const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
-    pub const WINHTTP_ACCESS_TYPE_NAMED_PROXY: u32 = 3;
+    pub const WINHTTP_FLAG_ASYNC: u32 = 0x1000_0000;
 
     pub const WINHTTP_AUTOPROXY_AUTO_DETECT: u32 = 0x0000_0001;
     pub const WINHTTP_AUTOPROXY_CONFIG_URL: u32 = 0x0000_0002;
@@ -146,6 +146,14 @@ pub mod win {
 
     pub const WINHTTP_AUTO_DETECT_TYPE_DHCP: u32 = 0x0000_0001;
     pub const WINHTTP_AUTO_DETECT_TYPE_DNS_A: u32 = 0x0000_0002;
+
+    pub const WINHTTP_CALLBACK_STATUS_REQUEST_ERROR: u32 = 0x0020_0000;
+    pub const WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE: u32 = 0x0100_0000;
+
+    pub const WINHTTP_RESET_ALL: u32 = 0x0000_FFFF;
+    pub const WINHTTP_RESET_OUT_OF_PROC: u32 = 0x0002_0000;
+
+    pub const ERROR_IO_PENDING: u32 = 997;
 
     pub const ERROR_WINHTTP_TIMEOUT: u32 = 12_002;
     pub const ERROR_WINHTTP_LOGIN_FAILURE: u32 = 12_015;
@@ -220,13 +228,38 @@ pub mod win {
         pub f_auto_logon_if_challenged: i32,
     }
 
-    /// Win32 `WINHTTP_PROXY_INFO`.
+    /// Win32 `WINHTTP_ASYNC_RESULT`.
     #[repr(C)]
-    pub struct WinHttpProxyInfo {
-        pub dw_access_type: u32,
-        pub lpsz_proxy: *mut u16,
-        pub lpsz_proxy_bypass: *mut u16,
+    pub struct WinHttpAsyncResult {
+        pub dw_result: usize,
+        pub dw_error: u32,
     }
+
+    /// Win32 `WINHTTP_PROXY_RESULT_ENTRY`.
+    #[repr(C)]
+    pub struct WinHttpProxyResultEntry {
+        pub f_proxy: i32,
+        pub f_bypass: i32,
+        pub proxy_scheme: i32,
+        pub pwsz_proxy: *mut u16,
+        pub proxy_port: u16,
+    }
+
+    /// Win32 `WINHTTP_PROXY_RESULT`.
+    #[repr(C)]
+    pub struct WinHttpProxyResult {
+        pub c_entries: u32,
+        pub p_entries: *mut WinHttpProxyResultEntry,
+    }
+
+    /// Win32 `WINHTTP_STATUS_CALLBACK`.
+    pub type WinHttpStatusCallback = unsafe extern "system" fn(
+        h_internet: HInternet,
+        dw_context: usize,
+        dw_internet_status: u32,
+        lpv_status_information: *const u8,
+        dw_status_information_length: u32,
+    );
 
     /// Prefix of Win32 `DNS_RECORDW` sufficient to traverse linked records and read `Data.CNAME`.
     ///
@@ -312,10 +345,20 @@ pub mod win {
         assert!(offset_of!(WinHttpAutoProxyOptions, dw_reserved) == 24);
         assert!(offset_of!(WinHttpAutoProxyOptions, f_auto_logon_if_challenged) == 28);
 
-        assert!(size_of::<WinHttpProxyInfo>() == 24);
-        assert!(offset_of!(WinHttpProxyInfo, dw_access_type) == 0);
-        assert!(offset_of!(WinHttpProxyInfo, lpsz_proxy) == 8);
-        assert!(offset_of!(WinHttpProxyInfo, lpsz_proxy_bypass) == 16);
+        assert!(size_of::<WinHttpAsyncResult>() == 16);
+        assert!(offset_of!(WinHttpAsyncResult, dw_result) == 0);
+        assert!(offset_of!(WinHttpAsyncResult, dw_error) == 8);
+
+        assert!(size_of::<WinHttpProxyResultEntry>() == 32);
+        assert!(offset_of!(WinHttpProxyResultEntry, f_proxy) == 0);
+        assert!(offset_of!(WinHttpProxyResultEntry, f_bypass) == 4);
+        assert!(offset_of!(WinHttpProxyResultEntry, proxy_scheme) == 8);
+        assert!(offset_of!(WinHttpProxyResultEntry, pwsz_proxy) == 16);
+        assert!(offset_of!(WinHttpProxyResultEntry, proxy_port) == 24);
+
+        assert!(size_of::<WinHttpProxyResult>() == 16);
+        assert!(offset_of!(WinHttpProxyResult, c_entries) == 0);
+        assert!(offset_of!(WinHttpProxyResult, p_entries) == 8);
 
         assert!(offset_of!(DnsRecordW, p_next) == 0);
         assert!(offset_of!(DnsRecordW, p_name) == 8);
@@ -367,15 +410,29 @@ pub mod win {
             dw_flags: u32,
         ) -> HInternet;
         pub fn WinHttpCloseHandle(h_internet: HInternet) -> i32;
+        pub fn WinHttpSetStatusCallback(
+            h_internet: HInternet,
+            lpfn_internet_callback: Option<WinHttpStatusCallback>,
+            dw_notification_flags: u32,
+            dw_reserved: usize,
+        ) -> *const u8;
         pub fn WinHttpGetIEProxyConfigForCurrentUser(
             p_proxy_config: *mut WinHttpCurrentUserIeProxyConfig,
         ) -> i32;
-        pub fn WinHttpGetProxyForUrl(
-            h_session: HInternet,
-            lpcwsz_url: *const u16,
+        pub fn WinHttpCreateProxyResolver(h_session: HInternet, ph_resolver: *mut HInternet)
+        -> u32;
+        pub fn WinHttpGetProxyForUrlEx(
+            h_resolver: HInternet,
+            pcwsz_url: *const u16,
             p_auto_proxy_options: *const WinHttpAutoProxyOptions,
-            p_proxy_info: *mut WinHttpProxyInfo,
-        ) -> i32;
+            p_context: usize,
+        ) -> u32;
+        pub fn WinHttpGetProxyResult(
+            h_resolver: HInternet,
+            p_proxy_result: *mut WinHttpProxyResult,
+        ) -> u32;
+        pub fn WinHttpFreeProxyResult(p_proxy_result: *mut WinHttpProxyResult);
+        pub fn WinHttpResetAutoProxy(h_session: HInternet, dw_flags: u32) -> u32;
     }
 
     #[link(name = "dnsapi")]
