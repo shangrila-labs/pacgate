@@ -25,6 +25,7 @@ pub fn parse_winhttp_proxy_list(raw: &str, target_scheme: &str) -> Result<Vec<Pr
     let mut scheme_specific: Vec<ProxyHop> = Vec::new();
     let mut generic: Vec<ProxyHop> = Vec::new();
     let mut saw_any_scheme_prefix = false;
+    let mut saw_socks_scheme = false;
 
     for segment in trimmed.split(';') {
         let seg = segment.trim();
@@ -57,6 +58,7 @@ pub fn parse_winhttp_proxy_list(raw: &str, target_scheme: &str) -> Result<Vec<Pr
             let scheme_lower = scheme.trim().to_ascii_lowercase();
             let val = value.trim();
             if scheme_lower == "socks" || scheme_lower == "socks4" || scheme_lower == "socks5" {
+                saw_socks_scheme = true;
                 if target_scheme.eq_ignore_ascii_case(&scheme_lower) {
                     return Err(PacError::UnsupportedProxyScheme(scheme_lower));
                 }
@@ -85,6 +87,10 @@ pub fn parse_winhttp_proxy_list(raw: &str, target_scheme: &str) -> Result<Vec<Pr
     }
     if !generic.is_empty() {
         return Ok(generic);
+    }
+    if saw_socks_scheme {
+        // Fail closed: a SOCKS-only static configuration must NEVER silently downgrade to DIRECT.
+        return Err(PacError::UnsupportedProxyScheme("socks".to_owned()));
     }
     if saw_any_scheme_prefix {
         // Static proxy configured only for another protocol (e.g. ftp=...) → DIRECT for this scheme.
@@ -319,6 +325,23 @@ mod tests {
             parse_winhttp_proxy_list("socks5://10.0.0.1:1080", "https"),
             Err(PacError::UnsupportedProxyScheme(_))
         ));
+        assert!(matches!(
+            parse_winhttp_proxy_list("socks=127.0.0.1:1080", "https"),
+            Err(PacError::UnsupportedProxyScheme(_))
+        ));
+        assert!(matches!(
+            parse_winhttp_proxy_list("socks=127.0.0.1:1080", "http"),
+            Err(PacError::UnsupportedProxyScheme(_))
+        ));
+        // Mixed list with valid http proxy still resolves http cleanly.
+        assert_eq!(
+            parse_winhttp_proxy_list("http=proxy.corp:8080;socks=127.0.0.1:1080", "http")
+                .expect("http entry present"),
+            vec![ProxyHop::HttpProxy {
+                host: "proxy.corp".to_owned(),
+                port: 8080
+            }]
+        );
     }
 
     #[test]

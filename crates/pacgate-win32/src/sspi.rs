@@ -236,8 +236,11 @@ mod platform {
     struct WinSspiSession {
         spn: String,
         spn_wide: Vec<u16>,
-        cred: CredHandleGuard,
+        // Field drop order is security-critical: Rust drops fields in declaration order,
+        // so `ctx` (`DeleteSecurityContext`) MUST be declared before `cred`
+        // (`FreeCredentialsHandle`) per Microsoft's documented SSPI lifetime rules.
         ctx: CtxHandleGuard,
+        cred: CredHandleGuard,
     }
 
     impl AuthSession for WinSspiSession {

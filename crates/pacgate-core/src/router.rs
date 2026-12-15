@@ -256,31 +256,38 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
             }
         };
 
-        // Pre-read small plain-HTTP body once if needed for cold 407 replay across hops.
+        // Pre-read small plain-HTTP body once if needed for cold 407 replay across hops,
+        // EXCEPT when the client sent `Expect: 100-continue` (the client is waiting for an
+        // interim 100 Continue from upstream before transmitting the body).
+        let expect_100_continue = has_expect_100_continue(&req.headers);
         let mut client_leftover = head_read.leftover;
-        let cold_body = match maybe_buffer_small_request_body(
-            &mut client,
-            &mut client_leftover,
-            req.framing,
-            self.config.max_cold_replay_body_bytes,
-        ) {
-            Ok(body) => body,
-            Err(err) => {
-                let _ = write_tcp_error_response(
-                    &mut client,
-                    400,
-                    "Bad Request",
-                    Some("body-read-error"),
-                );
-                self.log_error(
-                    conn_id,
-                    method_str,
-                    &target_authority,
-                    400,
-                    &err.to_string(),
-                    started,
-                );
-                return;
+        let cold_body = if expect_100_continue {
+            None
+        } else {
+            match maybe_buffer_small_request_body(
+                &mut client,
+                &mut client_leftover,
+                req.framing,
+                self.config.max_cold_replay_body_bytes,
+            ) {
+                Ok(body) => body,
+                Err(err) => {
+                    let _ = write_tcp_error_response(
+                        &mut client,
+                        400,
+                        "Bad Request",
+                        Some("body-read-error"),
+                    );
+                    self.log_error(
+                        conn_id,
+                        method_str,
+                        &target_authority,
+                        400,
+                        &err.to_string(),
+                        started,
+                    );
+                    return;
+                }
             }
         };
 
@@ -354,14 +361,27 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
         buffered_body: Option<&[u8]>,
         started: Instant,
     ) -> Result<(), HopOutcome> {
-        let upstream = self
-            .dialer
-            .connect(
-                req.target.host(),
-                req.target.port(),
-                self.config.upstream_connect_timeout,
-            )
-            .map_err(|e| HopOutcome::ConnectFailed(e.to_string()))?;
+        let upstream = match self.dialer.connect_direct(
+            req.target.host(),
+            req.target.port(),
+            self.config.upstream_connect_timeout,
+        ) {
+            Ok(s) => s,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                let _ =
+                    write_tcp_error_response(client, 403, "Forbidden", Some("forbidden-target"));
+                self.log_error(
+                    conn_id,
+                    req.method.as_str(),
+                    &req.target.authority(),
+                    403,
+                    &err.to_string(),
+                    started,
+                );
+                return Err(HopOutcome::Responded);
+            }
+            Err(err) => return Err(HopOutcome::ConnectFailed(err.to_string())),
+        };
 
         let _ = upstream.set_read_timeout(Some(self.config.handshake_timeout));
         let _ = upstream.set_write_timeout(Some(self.config.handshake_timeout));
@@ -412,74 +432,90 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
             return Err(HopOutcome::Responded);
         }
 
-        let bytes_in = match forward_request_body(
-            client,
-            client_leftover,
-            buffered_body,
-            req.framing,
-            &mut upstream,
-        ) {
-            Ok(n) => n.saturating_add(req_bytes.len() as u64),
-            Err(err) => {
-                let _ =
-                    write_tcp_error_response(client, 502, "Bad Gateway", Some("body-relay-failed"));
-                self.log_error(
-                    conn_id,
-                    req.method.as_str(),
-                    &req.target.authority(),
-                    502,
-                    &err.to_string(),
-                    started,
-                );
-                return Err(HopOutcome::Responded);
-            }
-        };
-
-        let resp_head = match read_head(&mut upstream, self.config.max_header_bytes) {
-            Ok(h) => h,
-            Err(err) => {
-                let _ = write_tcp_error_response(
+        let (bytes_in, parsed_resp, resp_leftover) =
+            if buffered_body.is_none() && req.framing != BodyFraming::None {
+                match stream_upload_and_read_final_response(
                     client,
-                    502,
-                    "Bad Gateway",
-                    Some("upstream-bad-response"),
-                );
-                self.log_error(
-                    conn_id,
-                    req.method.as_str(),
-                    &req.target.authority(),
-                    502,
-                    &err.to_string(),
-                    started,
-                );
-                return Err(HopOutcome::Responded);
-            }
-        };
-
-        let parsed_resp = match parse_response_head(&resp_head.head, req.method, false) {
-            Ok(r) => r,
-            Err(err) => {
-                let _ = write_tcp_error_response(
+                    &mut upstream,
+                    client_leftover,
+                    req.framing,
+                    req.method,
+                    false,
+                    self.config.max_header_bytes,
+                    self.config.handshake_timeout,
+                    req_bytes.len() as u64,
+                ) {
+                    Ok(triple) => triple,
+                    Err((code, err_str)) => {
+                        let _ = write_tcp_error_response(client, 502, "Bad Gateway", Some(code));
+                        self.log_error(
+                            conn_id,
+                            req.method.as_str(),
+                            &req.target.authority(),
+                            502,
+                            &err_str,
+                            started,
+                        );
+                        return Err(HopOutcome::Responded);
+                    }
+                }
+            } else {
+                let bytes_in = match forward_request_body(
                     client,
-                    502,
-                    "Bad Gateway",
-                    Some("upstream-bad-response"),
-                );
-                self.log_error(
-                    conn_id,
-                    req.method.as_str(),
-                    &req.target.authority(),
-                    502,
-                    &err.to_string(),
-                    started,
-                );
-                return Err(HopOutcome::Responded);
-            }
-        };
+                    client_leftover,
+                    buffered_body,
+                    req.framing,
+                    &mut upstream,
+                ) {
+                    Ok(n) => n.saturating_add(req_bytes.len() as u64),
+                    Err(err) => {
+                        let _ = write_tcp_error_response(
+                            client,
+                            502,
+                            "Bad Gateway",
+                            Some("body-relay-failed"),
+                        );
+                        self.log_error(
+                            conn_id,
+                            req.method.as_str(),
+                            &req.target.authority(),
+                            502,
+                            &err.to_string(),
+                            started,
+                        );
+                        return Err(HopOutcome::Responded);
+                    }
+                };
+                match read_final_response_head(
+                    &mut upstream,
+                    client,
+                    self.config.max_header_bytes,
+                    req.method,
+                    false,
+                ) {
+                    Ok((resp, leftover)) => (bytes_in, resp, leftover),
+                    Err(err) => {
+                        let _ = write_tcp_error_response(
+                            client,
+                            502,
+                            "Bad Gateway",
+                            Some("upstream-bad-response"),
+                        );
+                        self.log_error(
+                            conn_id,
+                            req.method.as_str(),
+                            &req.target.authority(),
+                            502,
+                            &err.to_string(),
+                            started,
+                        );
+                        return Err(HopOutcome::Responded);
+                    }
+                }
+            };
 
         let bytes_out =
-            relay_http_response(client, &mut upstream, &parsed_resp, &resp_head.leftover)
-                .unwrap_or(0);
+            relay_http_response(client, &mut upstream, &parsed_resp, &resp_leftover).unwrap_or(0);
         self.log_transaction(
             conn_id,
             req,
@@ -569,11 +605,12 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
         loop {
             let mut current_auth_header = auth_header_value.take();
             let is_connect = req.method == HttpMethod::Connect;
-            let bytes_in = if is_connect {
+            let (bytes_in, parsed_resp, resp_leftover) = if is_connect {
                 let mut head_bytes = build_connect_request(
                     &req.target.authority(),
                     current_auth_header.as_ref().map(|s| s.as_str()),
                 );
+                let head_len = head_bytes.len() as u64;
                 let write_res = upstream.write_all(&head_bytes);
                 // Immediately zeroize serialized header bytes and auth header (ANSSI-PA-074 R27).
                 pacgate_secret::zeroize_slice(&mut head_bytes);
@@ -590,7 +627,32 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
                     );
                     return Err(HopOutcome::Responded);
                 }
-                head_bytes.len() as u64
+                match read_final_response_head(
+                    &mut upstream,
+                    client,
+                    self.config.max_header_bytes,
+                    req.method,
+                    true,
+                ) {
+                    Ok((resp, leftover)) => (head_len, resp, leftover),
+                    Err(err) => {
+                        let _ = write_tcp_error_response(
+                            client,
+                            502,
+                            "Bad Gateway",
+                            Some("upstream-bad-response"),
+                        );
+                        self.log_error(
+                            conn_id,
+                            req.method.as_str(),
+                            &req.target.authority(),
+                            502,
+                            &err.to_string(),
+                            started,
+                        );
+                        return Err(HopOutcome::Responded);
+                    }
+                }
             } else {
                 let full_uri = match &req.target {
                     RequestTarget::AbsoluteHttp { full_uri, .. } => full_uri.as_str(),
@@ -606,6 +668,7 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
                     current_auth_header.as_ref().map(|s| s.as_str()),
                     keep_alive_for_auth,
                 );
+                let head_len = head_bytes.len() as u64;
                 let write_res = upstream.write_all(&head_bytes);
                 pacgate_secret::zeroize_slice(&mut head_bytes);
                 if let Some(ref mut sec) = current_auth_header {
@@ -621,73 +684,90 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
                     );
                     return Err(HopOutcome::Responded);
                 }
-                match forward_request_body(
-                    client,
-                    client_leftover,
-                    buffered_body,
-                    req.framing,
-                    &mut upstream,
-                ) {
-                    Ok(n) => n.saturating_add(head_bytes.len() as u64),
-                    Err(err) => {
-                        let _ = write_tcp_error_response(
-                            client,
-                            502,
-                            "Bad Gateway",
-                            Some("body-relay-failed"),
-                        );
-                        self.log_error(
-                            conn_id,
-                            req.method.as_str(),
-                            &req.target.authority(),
-                            502,
-                            &err.to_string(),
-                            started,
-                        );
-                        return Err(HopOutcome::Responded);
+
+                // For unbuffered streaming uploads (large bodies, chunked, or Expect: 100-continue),
+                // monitor upstream responses concurrently so early 407 challenges (before the body
+                // finishes) are captured and cached, and 100 Continue is forwarded cleanly.
+                if buffered_body.is_none() && req.framing != BodyFraming::None {
+                    match stream_upload_and_read_final_response(
+                        client,
+                        &mut upstream,
+                        client_leftover,
+                        req.framing,
+                        req.method,
+                        false,
+                        self.config.max_header_bytes,
+                        self.config.handshake_timeout,
+                        head_len,
+                    ) {
+                        Ok(triple) => triple,
+                        Err((code, err_str)) => {
+                            let _ =
+                                write_tcp_error_response(client, 502, "Bad Gateway", Some(code));
+                            self.log_error(
+                                conn_id,
+                                req.method.as_str(),
+                                &req.target.authority(),
+                                502,
+                                &err_str,
+                                started,
+                            );
+                            return Err(HopOutcome::Responded);
+                        }
                     }
-                }
-            };
-
-            let resp_head = match read_head(&mut upstream, self.config.max_header_bytes) {
-                Ok(h) => h,
-                Err(err) => {
-                    let _ = write_tcp_error_response(
+                } else {
+                    let body_len = match forward_request_body(
                         client,
-                        502,
-                        "Bad Gateway",
-                        Some("upstream-bad-response"),
-                    );
-                    self.log_error(
-                        conn_id,
-                        req.method.as_str(),
-                        &req.target.authority(),
-                        502,
-                        &err.to_string(),
-                        started,
-                    );
-                    return Err(HopOutcome::Responded);
-                }
-            };
-
-            let parsed_resp = match parse_response_head(&resp_head.head, req.method, is_connect) {
-                Ok(r) => r,
-                Err(err) => {
-                    let _ = write_tcp_error_response(
+                        client_leftover,
+                        buffered_body,
+                        req.framing,
+                        &mut upstream,
+                    ) {
+                        Ok(n) => n.saturating_add(head_len),
+                        Err(err) => {
+                            let _ = write_tcp_error_response(
+                                client,
+                                502,
+                                "Bad Gateway",
+                                Some("body-relay-failed"),
+                            );
+                            self.log_error(
+                                conn_id,
+                                req.method.as_str(),
+                                &req.target.authority(),
+                                502,
+                                &err.to_string(),
+                                started,
+                            );
+                            return Err(HopOutcome::Responded);
+                        }
+                    };
+                    match read_final_response_head(
+                        &mut upstream,
                         client,
-                        502,
-                        "Bad Gateway",
-                        Some("upstream-bad-response"),
-                    );
-                    self.log_error(
-                        conn_id,
-                        req.method.as_str(),
-                        &req.target.authority(),
-                        502,
-                        &err.to_string(),
-                        started,
-                    );
-                    return Err(HopOutcome::Responded);
+                        self.config.max_header_bytes,
+                        req.method,
+                        false,
+                    ) {
+                        Ok((resp, leftover)) => (body_len, resp, leftover),
+                        Err(err) => {
+                            let _ = write_tcp_error_response(
+                                client,
+                                502,
+                                "Bad Gateway",
+                                Some("upstream-bad-response"),
+                            );
+                            self.log_error(
+                                conn_id,
+                                req.method.as_str(),
+                                &req.target.authority(),
+                                502,
+                                &err.to_string(),
+                                started,
+                            );
+                            return Err(HopOutcome::Responded);
+                        }
+                    }
                 }
             };
 
@@ -800,8 +880,7 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
                 // Drain the 407 response body cleanly before reusing the socket; if draining fails
                 // or exceeds the safety cap, reconnect cleanly so the next leg cannot desync.
                 let drain_ok = !parsed_resp.connection_close
-                    && drain_response_body(&mut upstream, &parsed_resp, &resp_head.leftover)
-                        .is_ok();
+                    && drain_response_body(&mut upstream, &parsed_resp, &resp_leftover).is_ok();
 
                 let server_token_opt = match challenge {
                     NegotiateChallenge::OfferedWithToken(tok) => Some(tok),
@@ -927,7 +1006,7 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
                     client_clone,
                     upstream,
                     client_leftover,
-                    &resp_head.leftover,
+                    &resp_leftover,
                     self.config.idle_tunnel_timeout,
                     &self.shutdown,
                 )
@@ -949,7 +1028,7 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
             // Plain HTTP response or non-2xx CONNECT error (e.g., 403 URLBlocked): relay cleanly
             // and NEVER fall back to DIRECT.
             let bytes_out =
-                relay_http_response(client, &mut upstream, &parsed_resp, &resp_head.leftover)
+                relay_http_response(client, &mut upstream, &parsed_resp, &resp_leftover)
                     .unwrap_or(0);
             self.log_transaction(
                 conn_id,
@@ -1176,6 +1255,187 @@ fn build_connect_request(authority: &str, negotiate_b64: Option<&str>) -> Vec<u8
     out
 }
 
+const MAX_INTERIM_RESPONSES: usize = 8;
+const UPLOAD_POLL_TIMEOUT: Duration = Duration::from_millis(100);
+
+fn has_expect_100_continue(headers: &[HttpHeader]) -> bool {
+    headers.iter().any(|h| {
+        h.name.eq_ignore_ascii_case("expect")
+            && h.value_str()
+                .is_some_and(|v| v.to_ascii_lowercase().contains("100-continue"))
+    })
+}
+
+/// Reads upstream response head(s), forwarding any informational `1xx` responses
+/// (such as `100 Continue` or `103 Early Hints`) to `client` while preserving leftover
+/// bytes, until a final `>= 200` response arrives.
+fn read_final_response_head(
+    upstream: &mut TcpStream,
+    client: &mut TcpStream,
+    max_header_bytes: usize,
+    req_method: HttpMethod,
+    is_connect: bool,
+) -> Result<(ParsedResponse, Vec<u8>), ParseError> {
+    let mut carry: Vec<u8> = Vec::new();
+    for _ in 0..=MAX_INTERIM_RESPONSES {
+        let head_read = if carry.is_empty() {
+            read_head(upstream, max_header_bytes)?
+        } else {
+            let mut prefixed = PrefixedReader::new(&carry, upstream);
+            read_head(&mut prefixed, max_header_bytes)?
+        };
+        let parsed = parse_response_head(&head_read.head, req_method, is_connect)?;
+        if (100..200).contains(&parsed.status) && parsed.status != 101 {
+            // Forward interim 1xx response head immediately so Expect: 100-continue clients proceed.
+            let mut interim = Vec::with_capacity(head_read.head.len());
+            let _ = write!(
+                interim,
+                "{} {} {}\r\n",
+                parsed.version, parsed.status, parsed.reason
+            );
+            for h in strip_hop_by_hop_headers(&parsed.headers) {
+                interim.extend_from_slice(h.name.as_bytes());
+                interim.extend_from_slice(b": ");
+                interim.extend_from_slice(&h.value);
+                interim.extend_from_slice(b"\r\n");
+            }
+            interim.extend_from_slice(b"\r\n");
+            let _ = client.write_all(&interim);
+            let _ = client.flush();
+            carry = head_read.leftover;
+            continue;
+        }
+        return Ok((parsed, head_read.leftover));
+    }
+    Err(ParseError::MalformedStartLine)
+}
+
+/// Concurrently streams an unbuffered client request body to `upstream` while monitoring
+/// `upstream` for interim `1xx` responses (e.g. `100 Continue`) or early final responses
+/// (e.g. an immediate `407` before the proxy finishes reading a large upload).
+#[allow(clippy::too_many_arguments)]
+fn stream_upload_and_read_final_response(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    client_leftover: &[u8],
+    framing: BodyFraming,
+    req_method: HttpMethod,
+    is_connect: bool,
+    max_header_bytes: usize,
+    handshake_timeout: Duration,
+    head_len: u64,
+) -> Result<(u64, ParsedResponse, Vec<u8>), (&'static str, String)> {
+    let mut client_reader = client
+        .try_clone()
+        .map_err(|e| ("body-relay-failed", e.to_string()))?;
+    let mut upstream_writer = upstream
+        .try_clone()
+        .map_err(|e| ("body-relay-failed", e.to_string()))?;
+
+    let stop_upload = AtomicBool::new(false);
+    let upload_done = AtomicBool::new(false);
+    let _ = client_reader.set_read_timeout(Some(UPLOAD_POLL_TIMEOUT));
+    let _ = upstream_writer.set_write_timeout(Some(handshake_timeout));
+
+    let (upload_res, resp_res) = std::thread::scope(|s| {
+        let stop_ref = &stop_upload;
+        let done_ref = &upload_done;
+        let uploader = s.spawn(move || {
+            let mut cancel_reader = CancellableReader {
+                inner: &mut client_reader,
+                stop: stop_ref,
+                deadline: Instant::now() + handshake_timeout,
+            };
+            let res = match framing {
+                BodyFraming::None | BodyFraming::UntilEof => Ok(0u64),
+                BodyFraming::ContentLength(len) => copy_exact_bytes(
+                    &mut cancel_reader,
+                    client_leftover,
+                    &mut upstream_writer,
+                    len,
+                ),
+                BodyFraming::Chunked => relay_chunked_body(
+                    &mut cancel_reader,
+                    client_leftover,
+                    &mut upstream_writer,
+                    None,
+                ),
+            };
+            done_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+            res
+        });
+
+        let resp_res =
+            read_final_response_head(upstream, client, max_header_bytes, req_method, is_connect);
+        // Once a final response head arrives (especially an early 407 or error), signal the
+        // uploader thread to exit cleanly; if it is still blocked writing to upstream, shut
+        // down the upstream write-half so it unblocks immediately.
+        stop_upload.store(true, std::sync::atomic::Ordering::SeqCst);
+        if !upload_done.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = upstream.shutdown(Shutdown::Write);
+        }
+        let upload_res = uploader
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("request body upload worker panicked")));
+        (upload_res, resp_res)
+    });
+
+    // Restore original client read timeout after scoped upload completes.
+    let _ = client.set_read_timeout(Some(handshake_timeout));
+
+    match resp_res {
+        Ok((parsed, leftover)) => {
+            let body_bytes = upload_res.unwrap_or(0);
+            Ok((head_len.saturating_add(body_bytes), parsed, leftover))
+        }
+        Err(resp_err) => {
+            if let Err(upload_err) = upload_res {
+                Err(("body-relay-failed", upload_err.to_string()))
+            } else {
+                Err(("upstream-bad-response", resp_err.to_string()))
+            }
+        }
+    }
+}
+
+/// Reader wrapper that polls a cancellation flag on short read timeouts so an uploader
+/// thread exits promptly when upstream returns an early `407` or error response.
+struct CancellableReader<'a> {
+    inner: &'a mut TcpStream,
+    stop: &'a AtomicBool,
+    deadline: Instant,
+}
+
+impl Read for CancellableReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "upload cancelled by early upstream response",
+                ));
+            }
+            match self.inner.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut =>
+                {
+                    if Instant::now() >= self.deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "client body read timeout",
+                        ));
+                    }
+                    continue;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
 fn build_plain_http_request_head(
     req: &ParsedRequest,
     request_target: &str,
@@ -1183,7 +1443,6 @@ fn build_plain_http_request_head(
     keep_alive_for_auth: bool,
 ) -> Vec<u8> {
     let cleaned = strip_hop_by_hop_headers(&req.headers);
-    let has_host = cleaned.iter().any(|h| h.name.eq_ignore_ascii_case("host"));
     let mut out = Vec::with_capacity(512 + negotiate_b64.map_or(0, str::len));
     let _ = write!(
         out,
@@ -1191,16 +1450,23 @@ fn build_plain_http_request_head(
         req.method.as_str(),
         request_target
     );
-    if !has_host {
-        let host_hdr = if req.target.port() == 80 {
-            format_host_for_authority(req.target.host())
-        } else {
-            req.target.authority()
-        };
-        let _ = write!(out, "Host: {host_hdr}\r\n");
-    }
+    // Always regenerate Host strictly from req.target (discarding any mismatched incoming Host
+    // header so absolute-form -> origin-form rewriting cannot route to the wrong virtual host).
+    let host_hdr = if req.target.port() == 80 {
+        format_host_for_authority(req.target.host())
+    } else {
+        req.target.authority()
+    };
+    let _ = write!(out, "Host: {host_hdr}\r\n");
+
     for h in cleaned {
-        let _ = write!(out, "{}: {}\r\n", h.name, h.value);
+        if h.name.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        out.extend_from_slice(h.name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(&h.value);
+        out.extend_from_slice(b"\r\n");
     }
     if let Some(b64) = negotiate_b64 {
         let _ = write!(out, "Proxy-Authorization: Negotiate {b64}\r\n");
@@ -1278,7 +1544,7 @@ fn forward_request_body(
     match framing {
         BodyFraming::None => Ok(0),
         BodyFraming::ContentLength(len) => copy_exact_bytes(client, leftover, upstream, len),
-        BodyFraming::Chunked => relay_chunked_body(client, leftover, upstream),
+        BodyFraming::Chunked => relay_chunked_body(client, leftover, upstream, None),
         BodyFraming::UntilEof => Ok(0),
     }
 }
@@ -1296,7 +1562,10 @@ fn relay_http_response(
         resp.version, resp.status, resp.reason
     );
     for h in strip_hop_by_hop_headers(&resp.headers) {
-        let _ = write!(head_out, "{}: {}\r\n", h.name, h.value);
+        head_out.extend_from_slice(h.name.as_bytes());
+        head_out.extend_from_slice(b": ");
+        head_out.extend_from_slice(&h.value);
+        head_out.extend_from_slice(b"\r\n");
     }
     head_out.extend_from_slice(b"Connection: close\r\n\r\n");
     client.write_all(&head_out)?;
@@ -1304,7 +1573,7 @@ fn relay_http_response(
     let body_bytes = match resp.framing {
         BodyFraming::None => 0,
         BodyFraming::ContentLength(len) => copy_exact_bytes(upstream, leftover, client, len)?,
-        BodyFraming::Chunked => relay_chunked_body(upstream, leftover, client)?,
+        BodyFraming::Chunked => relay_chunked_body(upstream, leftover, client, None)?,
         BodyFraming::UntilEof => copy_until_eof(upstream, leftover, client)?,
     };
     Ok((head_out.len() as u64).saturating_add(body_bytes))
@@ -1329,13 +1598,7 @@ fn drain_response_body(
             Ok(())
         }
         BodyFraming::Chunked => {
-            let drained = relay_chunked_body(upstream, leftover, &mut sink)?;
-            if drained > MAX_407_DRAIN_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "407 chunked response body exceeds drain cap",
-                ));
-            }
+            let _ = relay_chunked_body(upstream, leftover, &mut sink, Some(MAX_407_DRAIN_BYTES))?;
             Ok(())
         }
     }
@@ -1410,11 +1673,13 @@ fn copy_until_eof<R: Read, W: Write>(
     Ok(written)
 }
 
-/// Streams an HTTP/1.1 `Transfer-Encoding: chunked` body while validating chunk framing.
+/// Streams an HTTP/1.1 `Transfer-Encoding: chunked` body while validating chunk framing
+/// and enforcing an optional incremental `max_bytes` budget during consumption.
 fn relay_chunked_body<R: Read, W: Write>(
     reader: &mut R,
     leftover: &[u8],
     writer: &mut W,
+    max_bytes: Option<u64>,
 ) -> io::Result<u64> {
     let mut chained = PrefixedReader::new(leftover, reader);
     let mut total: u64 = 0;
@@ -1439,8 +1704,16 @@ fn relay_chunked_body<R: Read, W: Write>(
         let chunk_len = u64::from_str_radix(hex_part, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk size overflow"))?;
 
-        writer.write_all(&size_line)?;
         total = total.saturating_add(size_line.len() as u64);
+        if let Some(cap) = max_bytes
+            && (total > cap || chunk_len > cap.saturating_sub(total))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunked body exceeds byte cap",
+            ));
+        }
+        writer.write_all(&size_line)?;
 
         if chunk_len == 0 {
             // Forward optional trailers until empty CRLF line (bounded).
@@ -1454,8 +1727,16 @@ fn relay_chunked_body<R: Read, W: Write>(
                         "chunk trailers too large",
                     ));
                 }
-                writer.write_all(&line)?;
                 total = total.saturating_add(line.len() as u64);
+                if let Some(cap) = max_bytes
+                    && total > cap
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "chunked body exceeds byte cap",
+                    ));
+                }
+                writer.write_all(&line)?;
                 if line == b"\r\n" {
                     break;
                 }
@@ -1474,8 +1755,16 @@ fn relay_chunked_body<R: Read, W: Write>(
                 "missing CRLF after chunk payload",
             ));
         }
-        writer.write_all(&crlf)?;
         total = total.saturating_add(2);
+        if let Some(cap) = max_bytes
+            && total > cap
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunked body exceeds byte cap",
+            ));
+        }
+        writer.write_all(&crlf)?;
     }
 
     Ok(total)
