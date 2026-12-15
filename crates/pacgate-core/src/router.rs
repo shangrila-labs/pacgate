@@ -526,6 +526,7 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
             bytes_out,
             started,
         );
+        graceful_shutdown_client(client);
         Ok(())
     }
 
@@ -1040,6 +1041,7 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
                 bytes_out,
                 started,
             );
+            graceful_shutdown_client(client);
             return Ok(());
         }
     }

@@ -52,21 +52,31 @@ pub fn parse_winhttp_proxy_list(raw: &str, target_scheme: &str) -> Result<Vec<Pr
             }
         }
 
-        // Handle WinINet/WinHTTP scheme-qualified list (`http=h:p;https=h:p;socks=h:p`).
-        if let Some((scheme, value)) = seg.split_once('=') {
-            saw_any_scheme_prefix = true;
-            let scheme_lower = scheme.trim().to_ascii_lowercase();
-            let val = value.trim();
-            if scheme_lower == "socks" || scheme_lower == "socks4" || scheme_lower == "socks5" {
-                saw_socks_scheme = true;
-                if target_scheme.eq_ignore_ascii_case(&scheme_lower) {
-                    return Err(PacError::UnsupportedProxyScheme(scheme_lower));
-                }
-                continue;
-            }
-            if scheme_lower.eq_ignore_ascii_case(target_scheme) {
-                for item in val.split_whitespace() {
-                    scheme_specific.push(parse_proxy_entry(item)?);
+        // Handle WinINet/WinHTTP scheme-qualified lists (`http=h:p;https=h:p` OR
+        // whitespace-separated `http=h:p https=h:p socks=h:p`).
+        if seg.contains('=') {
+            for token in seg.split_whitespace() {
+                if let Some((scheme, value)) = token.split_once('=') {
+                    saw_any_scheme_prefix = true;
+                    let scheme_lower = scheme.trim().to_ascii_lowercase();
+                    let val = value.trim();
+                    if scheme_lower == "socks"
+                        || scheme_lower == "socks4"
+                        || scheme_lower == "socks5"
+                    {
+                        saw_socks_scheme = true;
+                        if target_scheme.eq_ignore_ascii_case(&scheme_lower) {
+                            return Err(PacError::UnsupportedProxyScheme(scheme_lower));
+                        }
+                        continue;
+                    }
+                    if scheme_lower.eq_ignore_ascii_case(target_scheme) {
+                        scheme_specific.push(parse_proxy_entry(val)?);
+                    }
+                } else if token.eq_ignore_ascii_case("DIRECT") {
+                    generic.push(ProxyHop::Direct);
+                } else {
+                    generic.push(parse_proxy_entry(token)?);
                 }
             }
             continue;
@@ -310,6 +320,25 @@ mod tests {
             scheme_hops,
             vec![ProxyHop::HttpProxy {
                 host: "proxy-https.corp".to_owned(),
+                port: 8443
+            }]
+        );
+
+        let ws_http = parse_winhttp_proxy_list("http=proxy1:8080 https=proxy2:8443", "http")
+            .expect("whitespace-separated http");
+        assert_eq!(
+            ws_http,
+            vec![ProxyHop::HttpProxy {
+                host: "proxy1".to_owned(),
+                port: 8080
+            }]
+        );
+        let ws_https = parse_winhttp_proxy_list("http=proxy1:8080 https=proxy2:8443", "https")
+            .expect("whitespace-separated https");
+        assert_eq!(
+            ws_https,
+            vec![ProxyHop::HttpProxy {
+                host: "proxy2".to_owned(),
                 port: 8443
             }]
         );
