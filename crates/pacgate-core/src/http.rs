@@ -177,11 +177,28 @@ pub fn format_host_for_authority(host: &str) -> String {
     }
 }
 
-/// Validated single HTTP header field.
+/// Validated single HTTP header field preserving opaque `obs-text` (`0x80..=0xFF`) octets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpHeader {
     pub name: String,
-    pub value: String,
+    pub value: Vec<u8>,
+}
+
+impl HttpHeader {
+    /// Convenience constructor for UTF-8 / ASCII header values.
+    #[must_use]
+    pub fn new(name: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+
+    /// Returns the header value as `&str` when valid UTF-8.
+    #[must_use]
+    pub fn value_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.value).ok()
+    }
 }
 
 /// Body framing determined strictly from request or response headers.
@@ -225,15 +242,39 @@ pub enum NegotiateChallenge {
     OfferedWithToken(Vec<u8>),
 }
 
+/// Splits a raw HTTP header block (already stripped of trailing `\r\n\r\n`) on `\r\n` boundaries.
+fn split_crlf_lines(raw: &[u8]) -> Vec<&[u8]> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i.saturating_add(1) < raw.len() {
+        if raw.get(i) == Some(&b'\r') && raw.get(i.saturating_add(1)) == Some(&b'\n') {
+            if let Some(slice) = raw.get(start..i) {
+                lines.push(slice);
+            }
+            i = i.saturating_add(2);
+            start = i;
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+    if let Some(tail) = raw.get(start..) {
+        lines.push(tail);
+    }
+    lines
+}
+
 /// Parses and validates an HTTP/1.1 proxy request header block.
 pub fn parse_request_head(head: &[u8]) -> Result<ParsedRequest, ParseError> {
-    let text = std::str::from_utf8(head).map_err(|_| ParseError::MalformedStartLine)?;
-    let trimmed = text
-        .strip_suffix("\r\n\r\n")
+    let trimmed = head
+        .strip_suffix(b"\r\n\r\n")
         .ok_or(ParseError::MalformedStartLine)?;
 
-    let mut lines = trimmed.split("\r\n");
-    let start_line = lines.next().ok_or(ParseError::MalformedStartLine)?;
+    let lines = split_crlf_lines(trimmed);
+    let mut iter = lines.into_iter();
+    let start_line_bytes = iter.next().ok_or(ParseError::MalformedStartLine)?;
+    let start_line =
+        std::str::from_utf8(start_line_bytes).map_err(|_| ParseError::MalformedStartLine)?;
     let mut parts = start_line.split(' ');
     let method_str = parts.next().ok_or(ParseError::MalformedStartLine)?;
     let target_str = parts.next().ok_or(ParseError::MalformedStartLine)?;
@@ -252,7 +293,7 @@ pub fn parse_request_head(head: &[u8]) -> Result<ParsedRequest, ParseError> {
         _ => parse_absolute_http_uri(target_str)?,
     };
 
-    let headers = parse_headers(lines)?;
+    let headers = parse_headers(iter)?;
     let framing = determine_request_framing(method, &headers)?;
 
     Ok(ParsedRequest {
@@ -270,47 +311,69 @@ pub fn parse_response_head(
     request_method: HttpMethod,
     is_connect: bool,
 ) -> Result<ParsedResponse, ParseError> {
-    let text = std::str::from_utf8(head).map_err(|_| ParseError::MalformedStartLine)?;
-    let trimmed = text
-        .strip_suffix("\r\n\r\n")
+    let trimmed = head
+        .strip_suffix(b"\r\n\r\n")
         .ok_or(ParseError::MalformedStartLine)?;
 
-    let mut lines = trimmed.split("\r\n");
-    let start_line = lines.next().ok_or(ParseError::MalformedStartLine)?;
-    let (version_str, rest) = start_line
-        .split_once(' ')
+    let lines = split_crlf_lines(trimmed);
+    let mut iter = lines.into_iter();
+    let start_line_bytes = iter.next().ok_or(ParseError::MalformedStartLine)?;
+    let sp1 = start_line_bytes
+        .iter()
+        .position(|&b| b == b' ')
         .ok_or(ParseError::MalformedStartLine)?;
+    let version_bytes = start_line_bytes
+        .get(..sp1)
+        .ok_or(ParseError::MalformedStartLine)?;
+    let rest_bytes = start_line_bytes
+        .get(sp1.saturating_add(1)..)
+        .ok_or(ParseError::MalformedStartLine)?;
+
+    let version_str =
+        std::str::from_utf8(version_bytes).map_err(|_| ParseError::MalformedStartLine)?;
     if version_str != "HTTP/1.1" && version_str != "HTTP/1.0" {
         return Err(ParseError::UnsupportedHttpVersion(version_str.to_owned()));
     }
-    let (status_str, reason_str) = match rest.split_once(' ') {
-        Some((s, r)) => (s, r),
-        None => (rest, ""),
+
+    let (status_bytes, reason_bytes) = match rest_bytes.iter().position(|&b| b == b' ') {
+        Some(sp2) => (
+            rest_bytes
+                .get(..sp2)
+                .ok_or(ParseError::MalformedStartLine)?,
+            rest_bytes
+                .get(sp2.saturating_add(1)..)
+                .ok_or(ParseError::MalformedStartLine)?,
+        ),
+        None => (rest_bytes, &[][..]),
     };
-    if status_str.len() != 3 || !status_str.bytes().all(|b| b.is_ascii_digit()) {
+
+    if status_bytes.len() != 3 || !status_bytes.iter().all(|b| b.is_ascii_digit()) {
         return Err(ParseError::InvalidStatusCode);
     }
+    let status_str =
+        std::str::from_utf8(status_bytes).map_err(|_| ParseError::InvalidStatusCode)?;
     let status = status_str
         .parse::<u16>()
         .map_err(|_| ParseError::InvalidStatusCode)?;
     if !(100..=599).contains(&status) {
         return Err(ParseError::InvalidStatusCode);
     }
-    if reason_str
-        .bytes()
-        .any(|b| b == b'\r' || b == b'\n' || b == 0)
+    if reason_bytes
+        .iter()
+        .any(|&b| b == b'\r' || b == b'\n' || b == 0)
     {
         return Err(ParseError::MalformedStartLine);
     }
+    let reason_str = String::from_utf8_lossy(reason_bytes).into_owned();
 
-    let headers = parse_headers(lines)?;
+    let headers = parse_headers(iter)?;
     let connection_close = response_signals_close(version_str, &headers);
     let framing = determine_response_framing(status, request_method, is_connect, &headers)?;
 
     Ok(ParsedResponse {
         version: version_str.to_owned(),
         status,
-        reason: reason_str.to_owned(),
+        reason: reason_str,
         headers,
         framing,
         connection_close,
@@ -464,9 +527,27 @@ fn validate_target_host(host: &str) -> Result<(), ParseError> {
     Ok(())
 }
 
+fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if first == b' ' || first == b'\t' {
+            bytes = bytes.get(1..).unwrap_or(&[]);
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if last == b' ' || last == b'\t' {
+            bytes = bytes.get(..bytes.len().saturating_sub(1)).unwrap_or(&[]);
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
 fn parse_headers<'a, I>(lines: I) -> Result<Vec<HttpHeader>, ParseError>
 where
-    I: Iterator<Item = &'a str>,
+    I: Iterator<Item = &'a [u8]>,
 {
     let mut headers = Vec::new();
     for line in lines {
@@ -474,25 +555,32 @@ where
             return Err(ParseError::MalformedHeaderLine);
         }
         // Reject obs-fold (leading SP/HTAB continuation) per RFC 9112 §5.2 anti-smuggling.
-        if line.starts_with(' ') || line.starts_with('\t') {
+        if line.first() == Some(&b' ') || line.first() == Some(&b'\t') {
             return Err(ParseError::MalformedHeaderLine);
         }
-        let (name, value_raw) = line
-            .split_once(':')
+        let colon = line
+            .iter()
+            .position(|&b| b == b':')
             .ok_or(ParseError::MalformedHeaderLine)?;
-        if name.is_empty() || !name.bytes().all(is_tchar) {
+        let name_bytes = line.get(..colon).ok_or(ParseError::MalformedHeaderLine)?;
+        let value_raw = line
+            .get(colon.saturating_add(1)..)
+            .ok_or(ParseError::MalformedHeaderLine)?;
+        if name_bytes.is_empty() || !name_bytes.iter().copied().all(is_tchar) {
             return Err(ParseError::InvalidHeaderName);
         }
-        let value = value_raw.trim_matches([' ', '\t']);
+        let name = std::str::from_utf8(name_bytes).map_err(|_| ParseError::InvalidHeaderName)?;
+        let value = trim_http_ows(value_raw);
+        // Reject CR, LF, NUL, other CTLs (except HTAB), and DEL; permit RFC 9110 obs-text (0x80..=0xFF).
         if value
-            .bytes()
-            .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+            .iter()
+            .any(|&b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
         {
             return Err(ParseError::InvalidHeaderValue);
         }
         headers.push(HttpHeader {
             name: name.to_owned(),
-            value: value.to_owned(),
+            value: value.to_vec(),
         });
     }
     Ok(headers)
@@ -526,13 +614,15 @@ fn parse_content_length_headers(headers: &[HttpHeader]) -> Result<Option<u64>, P
             continue;
         }
         // Reject comma-separated multiple values unless strictly identical digits,
-        // and reject any sign/whitespace/non-digit characters (anti-smuggling).
-        for part in h.value.split(',') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        // and trim ONLY HTTP OWS (SP / HTAB) so non-ASCII whitespace like U+00A0 is rejected.
+        for part in h.value.split(|&b| b == b',') {
+            let trimmed = trim_http_ows(part);
+            if trimmed.is_empty() || !trimmed.iter().all(|b| b.is_ascii_digit()) {
                 return Err(ParseError::InvalidContentLength);
             }
-            let val = trimmed
+            let val_str =
+                std::str::from_utf8(trimmed).map_err(|_| ParseError::InvalidContentLength)?;
+            let val = val_str
                 .parse::<u64>()
                 .map_err(|_| ParseError::InvalidContentLength)?;
             if let Some(prev) = seen {
@@ -555,9 +645,9 @@ fn parse_transfer_encoding_headers(headers: &[HttpHeader]) -> Result<bool, Parse
             continue;
         }
         has_te = true;
-        for coding in h.value.split(',') {
-            let trimmed = coding.trim();
-            if trimmed.eq_ignore_ascii_case("chunked") {
+        for coding in h.value.split(|&b| b == b',') {
+            let trimmed = trim_http_ows(coding);
+            if trimmed.eq_ignore_ascii_case(b"chunked") {
                 chunked_count = chunked_count.saturating_add(1);
             } else {
                 return Err(ParseError::UnsupportedTransferEncoding);
@@ -631,12 +721,12 @@ fn response_signals_close(version: &str, headers: &[HttpHeader]) -> bool {
         if h.name.eq_ignore_ascii_case("connection")
             || h.name.eq_ignore_ascii_case("proxy-connection")
         {
-            for tok in h.value.split(',') {
-                let t = tok.trim();
-                if t.eq_ignore_ascii_case("close") {
+            for tok in h.value.split(|&b| b == b',') {
+                let t = trim_http_ows(tok);
+                if t.eq_ignore_ascii_case(b"close") {
                     return true;
                 }
-                if t.eq_ignore_ascii_case("keep-alive") {
+                if t.eq_ignore_ascii_case(b"keep-alive") {
                     saw_keep_alive = true;
                 }
             }
@@ -652,10 +742,12 @@ pub fn strip_hop_by_hop_headers(headers: &[HttpHeader]) -> Vec<HttpHeader> {
     let mut connection_tokens: Vec<String> = Vec::new();
     for h in headers {
         if h.name.eq_ignore_ascii_case("connection") {
-            for tok in h.value.split(',') {
-                let trimmed = tok.trim();
-                if !trimmed.is_empty() {
-                    connection_tokens.push(trimmed.to_ascii_lowercase());
+            for tok in h.value.split(|&b| b == b',') {
+                let trimmed = trim_http_ows(tok);
+                if !trimmed.is_empty()
+                    && let Ok(s) = std::str::from_utf8(trimmed)
+                {
+                    connection_tokens.push(s.to_ascii_lowercase());
                 }
             }
         }
@@ -682,10 +774,42 @@ pub fn strip_hop_by_hop_headers(headers: &[HttpHeader]) -> Vec<HttpHeader> {
         .collect()
 }
 
+/// Splits an HTTP authentication header value on commas occurring strictly outside
+/// RFC 9110 quoted strings (`"..."`), respecting `\"` and `\\` quoted-pair escapes.
+fn split_commas_outside_quotes(raw: &[u8]) -> Vec<&[u8]> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, &b) in raw.iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b',' {
+            if let Some(seg) = raw.get(start..idx) {
+                parts.push(seg);
+            }
+            start = idx.saturating_add(1);
+        }
+    }
+    if let Some(tail) = raw.get(start..) {
+        parts.push(tail);
+    }
+    parts
+}
+
 /// Inspects `Proxy-Authenticate` headers on a `407` response for a `Negotiate` challenge.
 ///
-/// Correctly handles both separate headers (`Proxy-Authenticate: Negotiate` +
-/// `Proxy-Authenticate: NTLM`) and comma-separated lists (`Negotiate, NTLM, Basic`).
+/// Correctly handles separate headers, comma-separated lists, and quoted parameters
+/// (e.g., `Basic realm="corp, Negotiate Zm9v", Negotiate`).
 pub fn extract_negotiate_challenge(
     headers: &[HttpHeader],
 ) -> Result<NegotiateChallenge, ParseError> {
@@ -694,22 +818,24 @@ pub fn extract_negotiate_challenge(
         if !h.name.eq_ignore_ascii_case("proxy-authenticate") {
             continue;
         }
-        for segment in h.value.split(',') {
-            let trimmed = segment.trim();
-            if trimmed.eq_ignore_ascii_case("negotiate") {
+        for segment in split_commas_outside_quotes(&h.value) {
+            let trimmed = trim_http_ows(segment);
+            if trimmed.eq_ignore_ascii_case(b"negotiate") {
                 found_bare = true;
                 continue;
             }
             if let Some(rest) = trimmed
                 .get(..9)
-                .filter(|p| p.eq_ignore_ascii_case("negotiate"))
+                .filter(|p| p.eq_ignore_ascii_case(b"negotiate"))
                 .and_then(|_| trimmed.get(9..))
-                && (rest.starts_with(' ') || rest.starts_with('\t'))
+                && (rest.first() == Some(&b' ') || rest.first() == Some(&b'\t'))
             {
-                let token_b64 = rest.trim();
-                if token_b64.is_empty() {
+                let token_bytes = trim_http_ows(rest);
+                if token_bytes.is_empty() {
                     found_bare = true;
                 } else {
+                    let token_b64 =
+                        std::str::from_utf8(token_bytes).map_err(|_| ParseError::InvalidBase64)?;
                     let decoded = base64::decode(token_b64)?;
                     return Ok(NegotiateChallenge::OfferedWithToken(decoded));
                 }
@@ -752,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_connect_and_plain_http_requests() {
+    fn parses_connect_and_plain_http_requests_and_preserves_obs_text() {
         let req = parse_request_head(
             b"CONNECT ghcr.io:443 HTTP/1.1\r\nHost: ghcr.io:443\r\nProxy-Connection: Keep-Alive\r\n\r\n",
         )
@@ -769,9 +895,9 @@ mod tests {
         assert_eq!(req.framing, BodyFraming::None);
 
         let plain = parse_request_head(
-            b"GET http://archive.ubuntu.com/ubuntu/dists/noble/InRelease?foo=1 HTTP/1.1\r\nHost: archive.ubuntu.com\r\n\r\n",
+            b"GET http://archive.ubuntu.com/ubuntu/dists/noble/InRelease?foo=1 HTTP/1.1\r\nHost: archive.ubuntu.com\r\nX-Legacy: caf\xe9\r\n\r\n",
         )
-        .expect("valid plain HTTP");
+        .expect("valid plain HTTP with obs-text");
         assert_eq!(plain.method, HttpMethod::Get);
         assert_eq!(plain.target.host(), "archive.ubuntu.com");
         assert_eq!(plain.target.port(), 80);
@@ -779,10 +905,21 @@ mod tests {
             plain.target.pac_url(),
             "http://archive.ubuntu.com/ubuntu/dists/noble/InRelease?foo=1"
         );
+        assert_eq!(plain.headers[1].value, b"caf\xe9");
+
+        // Upstream response with non-UTF-8 obs-text header value must also parse cleanly.
+        let resp = parse_response_head(
+            b"HTTP/1.1 200 OK\r\nX-Name: caf\xe9\r\nContent-Length: 0\r\n\r\n",
+            HttpMethod::Get,
+            false,
+        )
+        .expect("response with obs-text");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.headers[0].value, b"caf\xe9");
     }
 
     #[test]
-    fn rejects_request_smuggling_and_malformed_headers() {
+    fn rejects_request_smuggling_non_ows_framing_and_malformed_headers() {
         // Conflicting Content-Length + Transfer-Encoding
         let both = b"POST http://example.com/a HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert_eq!(
@@ -795,6 +932,18 @@ mod tests {
         assert_eq!(
             parse_request_head(dual_cl),
             Err(ParseError::ConflictingBodyFraming)
+        );
+
+        // Non-HTTP Unicode NBSP (U+00A0 = 0xC2 0xA0) in Content-Length and Transfer-Encoding
+        let nbsp_cl = "POST http://example.com/a HTTP/1.1\r\nHost: example.com\r\nContent-Length: \u{00a0}5\u{00a0}\r\n\r\n";
+        assert_eq!(
+            parse_request_head(nbsp_cl.as_bytes()),
+            Err(ParseError::InvalidContentLength)
+        );
+        let nbsp_te = "POST http://example.com/a HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: \u{00a0}chunked\u{00a0}\r\n\r\n";
+        assert_eq!(
+            parse_request_head(nbsp_te.as_bytes()),
+            Err(ParseError::UnsupportedTransferEncoding)
         );
 
         // obs-fold continuation
@@ -816,26 +965,11 @@ mod tests {
     #[test]
     fn strips_hop_by_hop_and_connection_named_headers() {
         let headers = vec![
-            HttpHeader {
-                name: "Host".to_owned(),
-                value: "example.com".to_owned(),
-            },
-            HttpHeader {
-                name: "Connection".to_owned(),
-                value: "keep-alive, X-Custom-Hop".to_owned(),
-            },
-            HttpHeader {
-                name: "X-Custom-Hop".to_owned(),
-                value: "drop-me".to_owned(),
-            },
-            HttpHeader {
-                name: "Proxy-Authorization".to_owned(),
-                value: "Basic dXNlcjpwYXNz".to_owned(),
-            },
-            HttpHeader {
-                name: "User-Agent".to_owned(),
-                value: "curl/8.22".to_owned(),
-            },
+            HttpHeader::new("Host", b"example.com"),
+            HttpHeader::new("Connection", b"keep-alive, X-Custom-Hop"),
+            HttpHeader::new("X-Custom-Hop", b"drop-me"),
+            HttpHeader::new("Proxy-Authorization", b"Basic dXNlcjpwYXNz"),
+            HttpHeader::new("User-Agent", b"curl/8.22"),
         ];
         let cleaned = strip_hop_by_hop_headers(&headers);
         assert_eq!(cleaned.len(), 2);
@@ -844,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_negotiate_challenge_and_rejects_ntlm_only() {
+    fn extracts_negotiate_challenge_respecting_quoted_strings_and_rejects_ntlm_only() {
         let resp = parse_response_head(
             b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n",
             HttpMethod::Connect,
@@ -857,19 +991,36 @@ mod tests {
             NegotiateChallenge::OfferedBare
         );
 
-        let ntlm_only = vec![HttpHeader {
-            name: "Proxy-Authenticate".to_owned(),
-            value: "NTLM, Basic realm=\"corp\"".to_owned(),
-        }];
+        // Quoted Basic realm containing ", Negotiate Zm9v, " must NOT be parsed as Negotiate!
+        let quoted_realm = vec![HttpHeader::new(
+            "Proxy-Authenticate",
+            br#"Basic realm="corp, Negotiate Zm9v, internal", Negotiate"#,
+        )];
+        assert_eq!(
+            extract_negotiate_challenge(&quoted_realm).expect("quoted realm parse"),
+            NegotiateChallenge::OfferedBare
+        );
+
+        // Escaped quote inside Basic realm followed by real Negotiate continuation token.
+        let escaped_quote = vec![HttpHeader::new(
+            "Proxy-Authenticate",
+            br#"Basic realm="corp\", Negotiate Zm9v", Negotiate YmFy"#,
+        )];
+        assert_eq!(
+            extract_negotiate_challenge(&escaped_quote).expect("escaped quote parse"),
+            NegotiateChallenge::OfferedWithToken(b"bar".to_vec())
+        );
+
+        let ntlm_only = vec![HttpHeader::new(
+            "Proxy-Authenticate",
+            b"NTLM, Basic realm=\"corp\"",
+        )];
         assert_eq!(
             extract_negotiate_challenge(&ntlm_only).expect("challenge parse"),
             NegotiateChallenge::NotOffered
         );
 
-        let continuation = vec![HttpHeader {
-            name: "Proxy-Authenticate".to_owned(),
-            value: "Negotiate Zm9vYmFy".to_owned(),
-        }];
+        let continuation = vec![HttpHeader::new("Proxy-Authenticate", b"Negotiate Zm9vYmFy")];
         assert_eq!(
             extract_negotiate_challenge(&continuation).expect("challenge parse"),
             NegotiateChallenge::OfferedWithToken(b"foobar".to_vec())
