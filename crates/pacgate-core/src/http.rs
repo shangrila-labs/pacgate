@@ -294,6 +294,15 @@ pub fn parse_request_head(head: &[u8]) -> Result<ParsedRequest, ParseError> {
     };
 
     let headers = parse_headers(iter)?;
+    // RFC 9112 §3.2: reject requests containing more than one Host header field.
+    if headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("host"))
+        .count()
+        > 1
+    {
+        return Err(ParseError::MalformedHeaderLine);
+    }
     let framing = determine_request_framing(method, &headers)?;
 
     Ok(ParsedRequest {
@@ -968,6 +977,14 @@ mod tests {
         assert_eq!(
             parse_request_head(bad_te),
             Err(ParseError::UnsupportedTransferEncoding)
+        );
+
+        // Duplicate Host header (RFC 9112 §3.2)
+        let dup_host =
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nHost: evil.example\r\n\r\n";
+        assert_eq!(
+            parse_request_head(dup_host),
+            Err(ParseError::MalformedHeaderLine)
         );
     }
 
