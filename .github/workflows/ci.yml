@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quality-linux:
+    name: Quality (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+          targets: x86_64-pc-windows-msvc
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint with Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run Rust test suite
+        run: cargo test --workspace --locked
+      - name: Cross-check Windows MSVC target
+        run: cargo check --workspace --target x86_64-pc-windows-msvc --locked
+      - name: Run CI script unit tests
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - name: Generate CycloneDX SBOM
+        run: python3 .github/scripts/generate_sbom.py --output target/pacgate.cdx.json
+
+  audit-rust:
+    name: Supply-Chain & Zero-Deps Audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Enforce strictly zero external crate dependencies
+        run: python3 .github/scripts/check_zero_deps.py
+
+  quality-windows:
+    name: Quality (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - name: Lint with Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run Rust test suite
+        run: cargo test --workspace --locked
+      - name: Build static-CRT release binary
+        run: cargo build --release --locked --bin pacgate
+      - name: Verify static CRT and OS-DLL import allowlist
+        run: python .github/scripts/check_windows_imports.py target/release/pacgate.exe
+      - name: Smoke-test binary invocation
+        run: .\target\release\pacgate.exe --version

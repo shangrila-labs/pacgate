@@ -1,0 +1,15 @@
+[package]
+name = "pacgate-core"
+version = "0.0.0"
+description = "Safe core HTTP/HTTPS forward proxy engine, policy enforcement, and PAC/CNAME/SSPI traits for pacgate."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+pacgate-secret = { path = "../pacgate-secret" }
+
+[lints]
+workspace = true

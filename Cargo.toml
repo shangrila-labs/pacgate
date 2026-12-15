@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/pacgate-secret",
+    "crates/pacgate-core",
+    "crates/pacgate-win32",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/shangrila-labs/pacgate"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+mem_forget = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+
+[package]
+name = "pacgate"
+version = "0.0.0"
+description = "Local Windows HTTP/HTTPS proxy with live WinHTTP PAC routing and Kerberos SSPI auth for WSL, PowerShell, and CLI tools."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+pacgate-core = { path = "crates/pacgate-core" }
+pacgate-win32 = { path = "crates/pacgate-win32" }
+
+[lints]
+workspace = true
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
