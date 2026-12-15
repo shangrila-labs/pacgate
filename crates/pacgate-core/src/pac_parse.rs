@@ -185,7 +185,12 @@ fn parse_proxy_host_port(raw: &str) -> Result<ProxyHop, PacError> {
 /// (`lpszProxyBypass`, semicolon- or whitespace-separated).
 #[must_use]
 pub fn host_matches_ie_bypass(host: &str, bypass_list: &str) -> bool {
-    let host_lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host_trimmed = host.trim();
+    let host_unbracketed = host_trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_trimmed);
+    let host_lower = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
     if host_lower.is_empty() {
         return false;
     }
@@ -196,20 +201,39 @@ pub fn host_matches_ie_bypass(host: &str, bypass_list: &str) -> bool {
             continue;
         }
         if entry == "<local>" {
-            if !host_lower.contains('.') {
+            if !host_lower.contains('.') && !host_lower.contains(':') {
                 return true;
             }
             continue;
         }
-        // Strip optional scheme (`http://`) and trailing `:port` from bypass pattern.
+        // Strip optional scheme (`http://`) and trailing `:port` while preserving IPv6 literals.
         let without_scheme = entry
             .split_once("://")
             .map_or(entry.as_str(), |(_, rest)| rest);
-        let pattern = without_scheme
-            .rsplit_once(':')
-            .filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
-            .map_or(without_scheme, |(h, _)| h)
-            .trim_end_matches('.');
+        let pattern = if let Some(rest) = without_scheme.strip_prefix('[') {
+            if let Some((inner, after)) = rest.split_once(']') {
+                if after.is_empty()
+                    || after
+                        .strip_prefix(':')
+                        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    inner
+                } else {
+                    without_scheme
+                }
+            } else {
+                without_scheme
+            }
+        } else if without_scheme.bytes().filter(|&b| b == b':').count() > 1 {
+            // Bare IPv6 literal or IPv6 wildcard pattern (multiple colons): never strip trailing hextet.
+            without_scheme
+        } else {
+            without_scheme
+                .rsplit_once(':')
+                .filter(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                .map_or(without_scheme, |(h, _)| h)
+        }
+        .trim_end_matches('.');
 
         if wildcard_match(pattern, &host_lower) {
             return true;
@@ -375,11 +399,17 @@ mod tests {
 
     #[test]
     fn matches_ie_static_bypass_patterns() {
-        let bypass = "<local>;*.finances.gouv.fr;10.*;intranet.alize:8080";
+        let bypass =
+            "<local>;*.finances.gouv.fr;10.*;intranet.alize:8080;2001:db8::1;[2001:db8::2]:443";
         assert!(host_matches_ie_bypass("intranet", bypass));
         assert!(host_matches_ie_bypass("mel.finances.gouv.fr", bypass));
         assert!(host_matches_ie_bypass("10.20.30.40", bypass));
         assert!(host_matches_ie_bypass("intranet.alize", bypass));
+        assert!(host_matches_ie_bypass("2001:db8::1", bypass));
+        assert!(host_matches_ie_bypass("[2001:db8::1]", bypass));
+        assert!(host_matches_ie_bypass("2001:db8::2", bypass));
+        assert!(host_matches_ie_bypass("[2001:db8::2]", bypass));
+        assert!(!host_matches_ie_bypass("2001:db8::3", "<local>"));
         assert!(!host_matches_ie_bypass("github.com", bypass));
     }
 }
