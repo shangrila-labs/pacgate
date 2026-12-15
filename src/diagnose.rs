@@ -153,10 +153,11 @@ where
                 snap.auto_detect,
                 cfg.wpad_enabled && snap.auto_detect
             );
+            let pac_url_redacted = snap.auto_config_url.as_deref().map(redact_url_for_log);
             let _ = writeln!(
                 out,
                 "  lpszAutoConfigUrl: {}",
-                snap.auto_config_url.as_deref().unwrap_or("<none>")
+                pac_url_redacted.as_deref().unwrap_or("<none>")
             );
             let _ = writeln!(
                 out,
@@ -477,7 +478,9 @@ mod tests {
         fn describe_config(&self) -> Result<IeProxySnapshot, PacError> {
             Ok(IeProxySnapshot {
                 auto_detect: false,
-                auto_config_url: Some("http://pac.example/proxy.pac".to_owned()),
+                auto_config_url: Some(
+                    "https://user:pac_pass@pac.example/proxy.pac?token=pac_secret".to_owned(),
+                ),
                 static_proxy: None,
                 static_bypass: None,
             })
@@ -548,6 +551,9 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
 
         let text = String::from_utf8(buf).expect("utf8");
+        assert!(text.contains("lpszAutoConfigUrl: https://pac.example/proxy.pac"));
+        assert!(!text.contains("pac_pass"));
+        assert!(!text.contains("pac_secret"));
         assert!(text.contains("CNAME canon.proxy.example -> SPN HTTP/canon.proxy.example"));
         assert!(text.contains("literal IP — unauthenticated (no CNAME/Kerberos)"));
         assert!(text.contains("DIRECT"));

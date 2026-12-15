@@ -134,7 +134,9 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Err(err) = server.serve() {
+    let serve_res = server.serve();
+    pacgate_win32::notify_shutdown_complete();
+    if let Err(err) = serve_res {
         eprintln!("fatal: proxy server terminated with I/O error: {err}");
         return ExitCode::FAILURE;
     }
