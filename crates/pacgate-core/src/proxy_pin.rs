@@ -293,8 +293,9 @@ pub fn normalize_dns_name(host: &str) -> Option<String> {
 }
 
 /// Returns `true` if the requested destination target is a forbidden loopback or
-/// unspecified address (SSRF / proxy self-loop guard), including alternate `inet_aton`
-/// numeric IPv4 representations (`127.1`, `2130706433`, `0x7f000001`, `0177.0.0.1`).
+/// unspecified address (SSRF / proxy self-loop guard), including scoped IPv6 literals
+/// (`[::1%1]`, `::1%eth0`) and alternate `inet_aton` numeric IPv4 representations
+/// (`127.1`, `2130706433`, `0x7f000001`, `0177.0.0.1`).
 #[must_use]
 pub fn is_forbidden_target_host(host: &str) -> bool {
     let trimmed = host.trim();
@@ -303,6 +304,17 @@ pub fn is_forbidden_target_host(host: &str) -> bool {
     }
 
     if let Some(ip) = parse_literal_ip(trimmed) {
+        return is_forbidden_ip(ip);
+    }
+
+    // Handle RFC 6874 / OS scoped IPv6 literals such as `[::1%1]` or `::1%eth0`.
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Some((addr_part, _zone)) = unbracketed.split_once('%')
+        && let Some(ip) = parse_literal_ip(addr_part)
+    {
         return is_forbidden_ip(ip);
     }
 
@@ -476,6 +488,9 @@ mod tests {
         assert!(is_forbidden_target_host("0.0.0.0"));
         assert!(is_forbidden_target_host("::"));
         assert!(is_forbidden_target_host("[::ffff:127.0.0.1]"));
+        assert!(is_forbidden_target_host("[::1%1]"));
+        assert!(is_forbidden_target_host("::1%eth0"));
+        assert!(is_forbidden_target_host("[::ffff:127.0.0.1%1]"));
         assert!(is_forbidden_target_host("localhost"));
         assert!(is_forbidden_target_host("LOCALHOST."));
         assert!(is_forbidden_target_host("api.localhost"));
