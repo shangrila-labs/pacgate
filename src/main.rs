@@ -1,24 +1,147 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! `pacgate` console-subsystem binary entrypoint (`#![forbid(unsafe_code)]`).
+
 #![forbid(unsafe_code)]
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
-        println!(
-            "{} {} ({})",
-            pacgate_core::APP_NAME,
-            env!("CARGO_PKG_VERSION"),
-            pacgate_win32::PLATFORM_NAME
-        );
-        return;
+mod cli;
+mod diagnose;
+mod logfile;
+
+use std::io;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use pacgate_core::log::Logger;
+use pacgate_core::policy::resolve_policy;
+use pacgate_core::router::ProxyEngine;
+use pacgate_core::server::ProxyServer;
+use pacgate_core::traits::PolicyStore;
+use pacgate_win32::{
+    PLATFORM_NAME, WinDnsCnameResolver, WinHklmPolicyStore, WinHttpPacResolver,
+    WinSspiKerberosAuth, install_ctrl_handler,
+};
+
+use crate::cli::{RunMode, parse_args, usage_text};
+use crate::logfile::{
+    CompositeSink, DEFAULT_MAX_BACKUPS, DEFAULT_MAX_LOG_BYTES, RotatingFileSink,
+    default_log_file_path,
+};
+
+fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let parsed = match parse_args(&raw_args) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match parsed.mode {
+        RunMode::Help => {
+            print!("{}", usage_text());
+            return ExitCode::SUCCESS;
+        }
+        RunMode::Version => {
+            println!(
+                "{} {} ({PLATFORM_NAME})",
+                pacgate_core::APP_NAME,
+                env!("CARGO_PKG_VERSION")
+            );
+            return ExitCode::SUCCESS;
+        }
+        RunMode::CheckUrl(_) | RunMode::Diagnose(_) | RunMode::Serve => {}
     }
 
-    println!(
-        "{} {} — bootstrap placeholder (implementation pending)",
-        pacgate_core::APP_NAME,
-        env!("CARGO_PKG_VERSION")
-    );
+    let hklm = match WinHklmPolicyStore::new().load_hklm_policy() {
+        Ok(policy) => policy,
+        Err(err) => {
+            eprintln!("fatal: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let resolved = match resolve_policy(hklm, parsed.overrides) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("fatal: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let pac = WinHttpPacResolver::new(resolved.config.wpad_enabled);
+    let dns = WinDnsCnameResolver::new();
+
+    match parsed.mode {
+        RunMode::CheckUrl(ref url) => {
+            let mut stdout = io::stdout().lock();
+            return diagnose::run_check_url(url, &resolved, &pac, dns, &mut stdout);
+        }
+        RunMode::Diagnose(ref urls) => {
+            let auth = WinSspiKerberosAuth::new();
+            let mut stdout = io::stdout().lock();
+            return diagnose::run_diagnose(
+                urls,
+                PLATFORM_NAME,
+                &resolved,
+                &pac,
+                dns,
+                &auth,
+                &mut stdout,
+            );
+        }
+        RunMode::Serve => {}
+        RunMode::Help | RunMode::Version => return ExitCode::SUCCESS,
+    }
+
+    let log_path = if parsed.disable_log_file {
+        None
+    } else {
+        parsed.log_file.or_else(default_log_file_path)
+    };
+
+    let file_sink = match log_path {
+        Some(path) => {
+            match RotatingFileSink::open(path, DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_BACKUPS) {
+                Ok(sink) => Some(sink),
+                Err(err) => {
+                    eprintln!("warning: unable to open log file ({err}); falling back to stderr");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
+    let emit_stderr = parsed.log_stderr || file_sink.is_none();
+    let sink = CompositeSink::new(file_sink, emit_stderr);
+    let logger = Arc::new(Logger::new(resolved.config.log_level, Box::new(sink)));
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    if let Err(err) = install_ctrl_handler(Arc::clone(&shutdown)) {
+        eprintln!("warning: {err}");
+    }
+
+    let auth = WinSspiKerberosAuth::new();
+    let engine = ProxyEngine::new(resolved.config, pac, dns, auth, logger, shutdown);
+    let server = match ProxyServer::bind(engine) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("fatal: failed to start proxy listener: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let serve_res = server.serve();
+    pacgate_win32::notify_shutdown_complete();
+    if let Err(err) = serve_res {
+        eprintln!("fatal: proxy server terminated with I/O error: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]

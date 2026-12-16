@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Isolated Win32 FFI boundary for `pacgate`.
+//!
+//! All `unsafe` Win32 OS calls (`winhttp.dll`, `dnsapi.dll`, `secur32.dll`, `advapi32.dll`,
+//! `kernel32.dll`) live exclusively inside this crate behind safe `pacgate-core` traits
+//! and deterministic RAII guards (`ANSSI-PA-074` R16, R27, R40, R44, R46, R49).
+
+pub mod ctrl;
+pub mod dns;
+mod ffi;
+pub mod registry;
+pub mod sspi;
+pub mod winhttp;
+
+pub use ctrl::{install_ctrl_handler, notify_shutdown_complete};
+pub use dns::WinDnsCnameResolver;
+pub use registry::{HKLM_POLICY_SUBKEY, WinHklmPolicyStore};
+pub use sspi::WinSspiKerberosAuth;
+pub use winhttp::WinHttpPacResolver;
 
 /// Human-readable target platform identifier.
 #[cfg(windows)]

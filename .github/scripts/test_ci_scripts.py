@@ -174,7 +174,11 @@ class ReleasePleaseConfigTests(unittest.TestCase):
         manifest = json.loads(
             (REPO_ROOT / ".release-please-manifest.json").read_text(encoding="utf-8")
         )
-        self.assertEqual(manifest, {".": "0.0.0"})
+        cargo_toml = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertEqual(set(manifest.keys()), {"."})
+        version = manifest["."]
+        self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+        self.assertIn(f'version = "{version}"', cargo_toml)
         self.assertEqual(cfg["release-type"], "rust")
         self.assertEqual(cfg["initial-version"], "0.1.0")
         self.assertEqual(cfg["versioning"], "default")
