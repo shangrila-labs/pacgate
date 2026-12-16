@@ -20,6 +20,7 @@ pub mod policy;
 pub mod proxy_pin;
 pub mod router;
 pub mod server;
+pub mod setup;
 pub mod traits;
 pub mod tunnel;
 
