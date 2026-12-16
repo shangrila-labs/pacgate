@@ -17,6 +17,9 @@ use super::wslconfig::WslConfigSnapshot;
 /// Current schema version written into `install-state.ini`.
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+/// Upper bound on tracked pending/managed proxy ports in `install-state.ini`.
+const MAX_MANAGED_PROXY_PORTS: usize = 64;
+
 /// Persisted record of what `pacgate install` modified so `pacgate uninstall`
 /// reverts only `pacgate`'s changes — even after multiple upgrades.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,9 +27,10 @@ pub struct InstallManifest {
     pub schema: u32,
     pub installed_exe: String,
     pub port: u16,
-    /// Previous managed port retained temporarily while a port-change upgrade is in progress
-    /// so an interrupted upgrade can still revert values pointing to either port.
-    pub prev_port: Option<u16>,
+    /// Loopback proxy ports written (or in-flight during an interrupted port upgrade) to
+    /// `HKCU\Environment` (`HTTP_PROXY`/`HTTPS_PROXY`), so uninstall cleanly reverts all
+    /// managed endpoints even across chained interrupted port changes.
+    pub managed_proxy_ports: Vec<u16>,
     pub path_added_dir: Option<String>,
     pub env_managed: bool,
     pub orig_http_proxy: Option<String>,
@@ -46,8 +50,15 @@ impl InstallManifest {
         if self.port == 0 {
             return Err(SetupError::InvalidPort(self.port));
         }
-        if let Some(0) = self.prev_port {
-            return Err(SetupError::InvalidPort(0));
+        if self.managed_proxy_ports.len() > MAX_MANAGED_PROXY_PORTS {
+            return Err(SetupError::ManifestCorrupt(format!(
+                "managed_proxy_ports exceeds cap ({MAX_MANAGED_PROXY_PORTS})"
+            )));
+        }
+        for &p in &self.managed_proxy_ports {
+            if p == 0 {
+                return Err(SetupError::InvalidPort(0));
+            }
         }
         for d in &self.configured_wsl_distros {
             validate_wsl_distro_name(d)?;
@@ -58,8 +69,14 @@ impl InstallManifest {
         let _ = writeln!(out, "schema={}", self.schema);
         write_escaped_kv(&mut out, "installed_exe", &self.installed_exe)?;
         let _ = writeln!(out, "port={}", self.port);
-        if let Some(prev) = self.prev_port {
-            let _ = writeln!(out, "prev_port={prev}");
+        if !self.managed_proxy_ports.is_empty() {
+            let joined = self
+                .managed_proxy_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = writeln!(out, "managed_proxy_ports={joined}");
         }
         if let Some(ref dir) = self.path_added_dir {
             write_escaped_kv(&mut out, "path_added_dir", dir)?;
@@ -111,7 +128,7 @@ impl InstallManifest {
         let mut schema: Option<u32> = None;
         let mut installed_exe: Option<String> = None;
         let mut port: Option<u16> = None;
-        let mut prev_port: Option<u16> = None;
+        let mut managed_proxy_ports: Vec<u16> = Vec::new();
         let mut path_added_dir: Option<String> = None;
         let mut env_managed = false;
         let mut orig_http_proxy: Option<String> = None;
@@ -163,14 +180,30 @@ impl InstallManifest {
                     }
                     port = Some(p);
                 }
-                "prev_port" => {
-                    let p = val.parse::<u16>().map_err(|_| {
-                        SetupError::ManifestCorrupt(format!("invalid prev_port '{val}'"))
-                    })?;
-                    if p == 0 {
-                        return Err(SetupError::InvalidPort(0));
+                "managed_proxy_ports" => {
+                    managed_proxy_ports.clear();
+                    for part in val.split(',') {
+                        let trimmed = part.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let p = trimmed.parse::<u16>().map_err(|_| {
+                            SetupError::ManifestCorrupt(format!(
+                                "invalid managed_proxy_ports entry '{trimmed}'"
+                            ))
+                        })?;
+                        if p == 0 {
+                            return Err(SetupError::InvalidPort(0));
+                        }
+                        if !managed_proxy_ports.contains(&p) {
+                            if managed_proxy_ports.len() >= MAX_MANAGED_PROXY_PORTS {
+                                return Err(SetupError::ManifestCorrupt(format!(
+                                    "managed_proxy_ports exceeds cap ({MAX_MANAGED_PROXY_PORTS})"
+                                )));
+                            }
+                            managed_proxy_ports.push(p);
+                        }
                     }
-                    prev_port = Some(p);
                 }
                 "path_added_dir" => path_added_dir = Some(val),
                 "env_managed" => env_managed = parse_bool(&val, key)?,
@@ -221,7 +254,7 @@ impl InstallManifest {
             schema,
             installed_exe,
             port,
-            prev_port,
+            managed_proxy_ports,
             path_added_dir,
             env_managed,
             orig_http_proxy,
@@ -304,7 +337,7 @@ impl InstallManifest {
             schema: MANIFEST_SCHEMA_VERSION,
             installed_exe: next.installed_exe.clone(),
             port: next.port,
-            prev_port: next.prev_port,
+            managed_proxy_ports: next.managed_proxy_ports.clone(),
             path_added_dir,
             env_managed,
             orig_http_proxy,
@@ -405,7 +438,7 @@ mod tests {
             schema: MANIFEST_SCHEMA_VERSION,
             installed_exe: r"C:\Users\dev\AppData\Local\Programs\pacgate\pacgate.exe".to_owned(),
             port: 8118,
-            prev_port: Some(3128),
+            managed_proxy_ports: vec![3128, 8118],
             path_added_dir: Some(r"C:\Users\dev\AppData\Local\Programs\pacgate".to_owned()),
             env_managed: true,
             orig_http_proxy: Some("http://%PROXY_HOST%:8080".to_owned()),
@@ -436,7 +469,7 @@ mod tests {
             schema: MANIFEST_SCHEMA_VERSION,
             installed_exe: r"C:\Users\dev\AppData\Local\Programs\pacgate\pacgate.exe".to_owned(),
             port: 3128,
-            prev_port: None,
+            managed_proxy_ports: vec![3128],
             path_added_dir: Some(r"C:\Users\dev\AppData\Local\Programs\pacgate".to_owned()),
             env_managed: true,
             orig_http_proxy: Some("http://%CORP_PROXY%:8080".to_owned()),
@@ -462,7 +495,7 @@ mod tests {
             schema: MANIFEST_SCHEMA_VERSION,
             installed_exe: r"C:\Users\dev\AppData\Local\Programs\pacgate\pacgate.exe".to_owned(),
             port: 3129,
-            prev_port: None,
+            managed_proxy_ports: vec![3129],
             path_added_dir: None,
             env_managed: true,
             orig_http_proxy: Some("http://127.0.0.1:3128".to_owned()),
@@ -507,8 +540,10 @@ mod tests {
         assert!(InstallManifest::parse("not_a_kv_line\n").is_err());
         assert!(InstallManifest::parse("schema=1\ninstalled_exe=C:\\a.exe\nport=0\n").is_err());
         assert!(
-            InstallManifest::parse("schema=1\ninstalled_exe=C:\\a.exe\nport=3128\nprev_port=0\n")
-                .is_err()
+            InstallManifest::parse(
+                "schema=1\ninstalled_exe=C:\\a.exe\nport=3128\nmanaged_proxy_ports=3128,0\n"
+            )
+            .is_err()
         );
         assert!(
             InstallManifest::parse(

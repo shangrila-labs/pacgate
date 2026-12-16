@@ -374,7 +374,7 @@ where
         schema: MANIFEST_SCHEMA_VERSION,
         installed_exe: target_exe_str.to_owned(),
         port,
-        prev_port: None,
+        managed_proxy_ports: Vec::new(),
         path_added_dir: None,
         env_managed: false,
         orig_http_proxy: None,
@@ -470,7 +470,8 @@ where
     }
 
     if !opts.no_env {
-        if !working_manifest.env_managed {
+        let was_env_managed = working_manifest.env_managed;
+        if !was_env_managed {
             working_manifest.env_managed = true;
             working_manifest.orig_http_proxy = cur_http_entry.as_ref().map(|e| e.value.clone());
             working_manifest.orig_http_proxy_kind = cur_http_entry.as_ref().map(|e| e.kind);
@@ -478,16 +479,28 @@ where
             working_manifest.orig_https_proxy_kind = cur_https_entry.as_ref().map(|e| e.kind);
             working_manifest.orig_no_proxy = cur_no_proxy_entry.as_ref().map(|e| e.value.clone());
             working_manifest.orig_no_proxy_kind = cur_no_proxy_entry.as_ref().map(|e| e.kind);
-        } else if working_manifest.port != port && working_manifest.prev_port.is_none() {
-            // Retain the old port alongside the new port until every proxy variable is updated,
-            // so an interrupted upgrade can cleanly revert values pointing at either endpoint.
-            working_manifest.prev_port = Some(working_manifest.port);
+        } else if !working_manifest
+            .managed_proxy_ports
+            .contains(&working_manifest.port)
+        {
+            // Retain the current manifest port alongside any previously pending ports before
+            // starting another port migration, so chained interrupted retries still revert cleanly.
+            working_manifest
+                .managed_proxy_ports
+                .push(working_manifest.port);
+        }
+        if !working_manifest.managed_proxy_ports.contains(&port) {
+            working_manifest.managed_proxy_ports.push(port);
         }
         working_manifest.port = port;
-        // Checkpoint original environment values, registry kinds, and both ports BEFORE overwriting.
+        // Checkpoint original environment values, registry kinds, and all in-flight managed ports
+        // BEFORE overwriting HKCU\Environment.
         persist_manifest(&ctx.manifest_path(), &working_manifest)?;
 
         let merged_no_proxy = merge_no_proxy(cur_no_proxy_entry.as_ref().map(|e| e.value.as_str()));
+        let no_proxy_kind = cur_no_proxy_entry
+            .as_ref()
+            .map_or(EnvValueKind::Sz, |e| e.kind);
         env_store.set_var(
             "HTTP_PROXY",
             &EnvEntry {
@@ -506,14 +519,18 @@ where
             "NO_PROXY",
             &EnvEntry {
                 value: merged_no_proxy,
-                kind: EnvValueKind::Sz,
+                kind: no_proxy_kind,
             },
         )?;
-        working_manifest.prev_port = None;
+        // Every proxy variable now points to `port`; collapse recovery ports and checkpoint.
+        working_manifest.managed_proxy_ports = vec![port];
+        persist_manifest(&ctx.manifest_path(), &working_manifest)?;
         env_changed = true;
     } else if working_manifest.env_managed && working_manifest.port != port {
-        if working_manifest.prev_port.is_none() {
-            working_manifest.prev_port = Some(working_manifest.port);
+        if working_manifest.managed_proxy_ports.is_empty() {
+            working_manifest
+                .managed_proxy_ports
+                .push(working_manifest.port);
         }
         let _ = writeln!(
             out,
@@ -618,9 +635,6 @@ where
 
     // 6. Final manifest checkpoint confirming complete state.
     working_manifest.port = port;
-    if !working_manifest.env_managed || !opts.no_env {
-        working_manifest.prev_port = None;
-    }
     persist_manifest(&ctx.manifest_path(), &working_manifest)?;
     let _ = writeln!(
         out,
@@ -791,12 +805,15 @@ where
 
     // 2. Revert HKCU\Environment and User PATH (restoring original registry value kinds).
     let mut env_changed = false;
-    let mut managed_proxy_urls = vec![loopback_proxy_url(manifest.port)];
-    if let Some(prev) = manifest.prev_port
-        && prev != manifest.port
-    {
-        managed_proxy_urls.push(loopback_proxy_url(prev));
-    }
+    let managed_proxy_urls: Vec<String> = if manifest.managed_proxy_ports.is_empty() {
+        vec![loopback_proxy_url(manifest.port)]
+    } else {
+        manifest
+            .managed_proxy_ports
+            .iter()
+            .map(|&p| loopback_proxy_url(p))
+            .collect()
+    };
 
     if manifest.env_managed {
         if revert_single_proxy_var(
@@ -951,7 +968,7 @@ where
         schema: MANIFEST_SCHEMA_VERSION,
         installed_exe: manifest.installed_exe.clone(),
         port: manifest.port,
-        prev_port: None,
+        managed_proxy_ports: Vec::new(),
         path_added_dir: None,
         env_managed: false,
         orig_http_proxy: None,
@@ -3264,6 +3281,7 @@ mod tests {
             "http://%OLD_HTTPS%:8080",
             EnvValueKind::ExpandSz,
         );
+        env.seed("NO_PROXY", "%USERDNSDOMAIN%", EnvValueKind::ExpandSz);
         let listening = std::sync::Arc::new(AtomicBool::new(false));
         let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
         let wsl = MockWsl {
@@ -3300,6 +3318,11 @@ mod tests {
             .expect("initial 3128"),
             ExitCode::SUCCESS
         );
+        // Merged NO_PROXY must preserve REG_EXPAND_SZ while installed so %USERDNSDOMAIN% expands.
+        let installed_no_proxy = env.get("NO_PROXY").expect("NO_PROXY installed");
+        assert_eq!(installed_no_proxy.kind, EnvValueKind::ExpandSz);
+        assert!(installed_no_proxy.value.contains("%USERDNSDOMAIN%"));
+        assert!(installed_no_proxy.value.contains("127.0.0.1"));
 
         // Inject failure on HTTPS_PROXY during port upgrade 3128 -> 8118 so HTTP_PROXY is 8118
         // while HTTPS_PROXY remains 3128.
@@ -3338,7 +3361,44 @@ mod tests {
             "http://127.0.0.1:3128"
         );
 
-        // Clear fault and uninstall: BOTH 8118 and 3128 values must be reverted cleanly!
+        // Retry with a THIRD port (9000) and inject failure on HTTP_PROXY:
+        // HTTP_PROXY remains 8118, HTTPS_PROXY remains 3128, and all three ports are tracked.
+        *env.fail_set_for.lock().expect("lock") = Some("HTTP_PROXY".to_owned());
+        let resolved_9000 = resolve_policy(
+            None,
+            CliOverrides {
+                listen_port: Some(9000),
+                ..CliOverrides::default()
+            },
+        )
+        .expect("9000");
+        let err2 = run_install(
+            &opts,
+            &resolved_9000,
+            "test-os",
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &DummyPac,
+            DummyDns,
+            &DummyAuth,
+            &mut stdin,
+            &mut out,
+        )
+        .expect_err("injected HTTP_PROXY failure on third port");
+        assert!(matches!(err2, SetupError::EnvStoreFailure(_)));
+        assert_eq!(
+            env.get("HTTP_PROXY").expect("HTTP_PROXY").value,
+            "http://127.0.0.1:8118"
+        );
+        assert_eq!(
+            env.get("HTTPS_PROXY").expect("HTTPS_PROXY").value,
+            "http://127.0.0.1:3128"
+        );
+
+        // Clear fault and uninstall: BOTH 8118 and 3128 values and NO_PROXY ExpandSz must revert cleanly!
         *env.fail_set_for.lock().expect("lock") = None;
         let uninst = UninstallCliOptions {
             yes: true,
@@ -3348,7 +3408,7 @@ mod tests {
         assert_eq!(
             run_uninstall(
                 &uninst,
-                &resolved_8118,
+                &resolved_9000,
                 &ctx,
                 &env,
                 &sched,
@@ -3364,6 +3424,9 @@ mod tests {
         let restored_https = env.get("HTTPS_PROXY").expect("HTTPS_PROXY restored");
         assert_eq!(restored_https.value, "http://%OLD_HTTPS%:8080");
         assert_eq!(restored_https.kind, EnvValueKind::ExpandSz);
+        let restored_no_proxy = env.get("NO_PROXY").expect("NO_PROXY restored");
+        assert_eq!(restored_no_proxy.value, "%USERDNSDOMAIN%");
+        assert_eq!(restored_no_proxy.kind, EnvValueKind::ExpandSz);
     }
 
     #[test]
