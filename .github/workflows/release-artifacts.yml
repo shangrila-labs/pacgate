@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   build-and-upload:
-    name: Build Windows binary & SBOM
+    name: Build Windows exe, ZIP, MSI & SBOM
     runs-on: windows-latest
     timeout-minutes: 25
     permissions:
@@ -31,23 +31,55 @@ jobs:
         run: cargo build --release --locked --bin pacgate
       - name: Verify static CRT and OS-DLL imports
         run: python .github/scripts/check_windows_imports.py target/release/pacgate.exe
-      - name: Stage release artifacts, CycloneDX SBOM, and SHA256SUMS
+      - name: Build SBOM, deterministic ZIP, WiX v5 MSI, and unified SHA256SUMS
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $ver = (python -c "import json, subprocess; m=json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps','--format-version','1'])); print(next(p['version'] for p in m['packages'] if p['name']=='pacgate'))").Trim()
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/pacgate.exe dist/pacgate-x86_64-pc-windows-msvc.exe
-          python .github/scripts/generate_sbom.py `
-            --output dist/pacgate.cdx.json `
-            --sha256sums dist/SHA256SUMS.txt `
-            --hash-file dist/pacgate-x86_64-pc-windows-msvc.exe
+
+          $exeDist = "dist/pacgate-x86_64-pc-windows-msvc.exe"
+          $sbomDist = "dist/pacgate.cdx.json"
+          $zipDist = "dist/pacgate-$ver-x86_64-pc-windows-msvc.zip"
+          $msiDist = "dist/pacgate-$ver-x86_64.msi"
+          $sumsDist = "dist/SHA256SUMS.txt"
+
+          Copy-Item target/release/pacgate.exe $exeDist
+          python .github/scripts/generate_sbom.py --output $sbomDist
+          python .github/scripts/package_windows.py `
+            --exe target/release/pacgate.exe `
+            --sbom $sbomDist `
+            --zip-out $zipDist
+
+          dotnet tool install --tool-path .wix wix --version 5.0.2
+          .\.wix\wix.exe build packaging\windows\pacgate.wxs `
+            -arch x64 `
+            -d "Version=$ver" `
+            -d "ExePath=target\release\pacgate.exe" `
+            -d "LicensePath=LICENSE" `
+            -d "SbomPath=$sbomDist" `
+            -o $msiDist
+
+          python .github/scripts/package_windows.py `
+            --sha256sums-out $sumsDist `
+            --hash-file $exeDist `
+            --hash-file $zipDist `
+            --hash-file $msiDist `
+            --hash-file $sbomDist
+
+          echo "PACKAGE_VERSION=$ver" >> $env:GITHUB_ENV
       - name: Upload release assets
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
-        run: >
-          gh release upload "$env:TAG"
-          dist/pacgate-x86_64-pc-windows-msvc.exe
-          dist/pacgate.cdx.json
-          dist/SHA256SUMS.txt
-          --clobber
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:PACKAGE_VERSION
+          gh release upload "$env:TAG" `
+            dist/pacgate-x86_64-pc-windows-msvc.exe `
+            "dist/pacgate-$ver-x86_64-pc-windows-msvc.zip" `
+            "dist/pacgate-$ver-x86_64.msi" `
+            dist/pacgate.cdx.json `
+            dist/SHA256SUMS.txt `
+            --clobber

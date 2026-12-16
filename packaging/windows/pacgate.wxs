@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Per-user WiX v5 MSI installer for pacgate (zero UAC elevation, ICE38/ICE64 compliant). -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="pacgate"
+    Manufacturer="shangrila-labs"
+    Version="$(var.Version)"
+    UpgradeCode="7A5F2C9E-4B18-4D6A-9E31-8C4D5F2A1B73"
+    Scope="perUser"
+    InstallerVersion="500"
+    Compressed="yes">
+
+    <SummaryInformation
+      Description="Local Windows HTTP/HTTPS forward proxy with live WinHTTP PAC routing and Kerberos-only SSPI authentication"
+      Manufacturer="shangrila-labs" />
+
+    <MajorUpgrade
+      DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/shangrila-labs/pacgate" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/shangrila-labs/pacgate/blob/main/docs/bercy-deployment.md" />
+    <Property Id="ARPCOMMENTS" Value="Local Windows HTTP/HTTPS forward proxy with live WinHTTP PAC routing and Kerberos-only SSPI authentication." />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="UserProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="pacgate" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="PacgateComponents" Directory="INSTALLFOLDER">
+      <Component Id="PacgateBinaryComponent" Guid="C8D4E912-6F3A-4E1C-8A55-2E9B7C4A1D60">
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\pacgate\Installer"
+          Name="BinaryInstalled"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveUserProgramsDir" Directory="UserProgramsDir" On="uninstall" />
+        <File Id="PacgateExe" Source="$(var.ExePath)" Name="pacgate.exe" />
+      </Component>
+
+      <Component Id="PacgateMetadataComponent" Guid="4E7A1B3C-9D24-4F8B-B612-7E5A9C3D0F84">
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\pacgate\Installer"
+          Name="MetadataInstalled"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+        <File Id="LicenseFile" Source="$(var.LicensePath)" Name="LICENSE" />
+        <File Id="SbomFile" Source="$(var.SbomPath)" Name="pacgate.cdx.json" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="pacgate" Level="1">
+      <ComponentGroupRef Id="PacgateComponents" />
+    </Feature>
+
+    <!-- Stop any running per-user pacgate task before InstallValidate so upgrades and uninstalls
+         never encounter locked pacgate.exe or trigger reboot prompts. -->
+    <CustomAction
+      Id="StopRunningPacgate"
+      Directory="LocalAppDataFolder"
+      ExeCommand='"[INSTALLFOLDER]pacgate.exe" uninstall --stop-only --yes'
+      Execute="immediate"
+      Return="ignore" />
+
+    <!-- Configure Scheduled Task, HKCU\Environment, and WSL2 non-interactively after files land. -->
+    <CustomAction
+      Id="RunPacgateInstall"
+      FileRef="PacgateExe"
+      ExeCommand="install --in-place --yes --no-restart-wsl --skip-diagnose"
+      Execute="deferred"
+      Impersonate="yes"
+      Return="check" />
+
+    <!-- Roll back partial host changes if a fresh install fails inside RunPacgateInstall. -->
+    <CustomAction
+      Id="RollbackPacgateInstall"
+      FileRef="PacgateExe"
+      ExeCommand="uninstall --keep-binary --yes --no-restart-wsl"
+      Execute="rollback"
+      Impersonate="yes"
+      Return="ignore" />
+
+    <!-- Revert task, HKCU\Environment, .wslconfig, and WSL2 on true uninstall (never on upgrade). -->
+    <CustomAction
+      Id="RunPacgateUninstall"
+      FileRef="PacgateExe"
+      ExeCommand="uninstall --keep-binary --yes --no-restart-wsl"
+      Execute="deferred"
+      Impersonate="yes"
+      Return="check" />
+
+    <InstallExecuteSequence>
+      <Custom Action="StopRunningPacgate" Before="InstallValidate" Condition="Installed OR WIX_UPGRADE_DETECTED" />
+      <Custom Action="RollbackPacgateInstall" Before="RunPacgateInstall" Condition='NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT REMOVE="ALL"' />
+      <Custom Action="RunPacgateInstall" After="InstallFiles" Condition='NOT REMOVE="ALL"' />
+      <Custom Action="RunPacgateUninstall" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>
