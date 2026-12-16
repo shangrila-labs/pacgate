@@ -132,11 +132,21 @@ jobs:
           $installLog = (Join-Path (Resolve-Path dist).Path "msi-install.log")
           $uninstallLog = (Join-Path (Resolve-Path dist).Path "msi-uninstall.log")
 
+          function Show-MsiLogErrors([string]$LogPath) {
+            if (-not (Test-Path $LogPath)) { return }
+            $matches = Get-Content $LogPath | Select-String -Pattern "Return value 3|Error 17|CustomAction|RunPacgate|StopRunning|RollbackPacgate|Action ended" -Context 2,2
+            if ($matches) {
+              $matches | ForEach-Object { $_.ToString() }
+            } else {
+              Get-Content $LogPath -Tail 200
+            }
+          }
+
           # 1. Live per-user silent install
           $p = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", "`"$msiPath`"", "/qn", "/l*v", "`"$installLog`"") -Wait -PassThru
           if ($p.ExitCode -ne 0) {
-            Write-Host "=== MSI install failed (exit $($p.ExitCode)) — log tail ==="
-            if (Test-Path $installLog) { Get-Content $installLog -Tail 120 }
+            Write-Host "=== MSI install failed (exit $($p.ExitCode)) — relevant log lines ==="
+            Show-MsiLogErrors $installLog
             throw "msiexec /i failed with exit code $($p.ExitCode)"
           }
 
@@ -169,8 +179,8 @@ jobs:
           # 3. Live silent uninstall
           $u = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/x", "`"$msiPath`"", "/qn", "/l*v", "`"$uninstallLog`"") -Wait -PassThru
           if ($u.ExitCode -ne 0) {
-            Write-Host "=== MSI uninstall failed (exit $($u.ExitCode)) — log tail ==="
-            if (Test-Path $uninstallLog) { Get-Content $uninstallLog -Tail 120 }
+            Write-Host "=== MSI uninstall failed (exit $($u.ExitCode)) — relevant log lines ==="
+            Show-MsiLogErrors $uninstallLog
             throw "msiexec /x failed with exit code $($u.ExitCode)"
           }
 
@@ -184,14 +194,18 @@ jobs:
           if ($remainingTasks.Count -ne 0) { throw "pacgate-* Scheduled Task still exists after MSI uninstall" }
 
           # 5. Verify MSI removal still succeeds cleanly if user ran `pacgate uninstall` from CLI first
-          $p2 = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", "`"$msiPath`"", "/qn") -Wait -PassThru
-          if ($p2.ExitCode -ne 0) { throw "second msiexec /i failed with exit code $($p2.ExitCode)" }
+          $p2 = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", "`"$msiPath`"", "/qn", "/l*v", "`"$installLog`"") -Wait -PassThru
+          if ($p2.ExitCode -ne 0) {
+            Write-Host "=== Second MSI install failed (exit $($p2.ExitCode)) — relevant log lines ==="
+            Show-MsiLogErrors $installLog
+            throw "second msiexec /i failed with exit code $($p2.ExitCode)"
+          }
           & $installedExe uninstall --yes --no-restart-wsl
           if ($LASTEXITCODE -ne 0) { throw "CLI self-uninstall failed with $LASTEXITCODE" }
           $u2 = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/x", "`"$msiPath`"", "/qn", "/l*v", "`"$uninstallLog`"") -Wait -PassThru
           if ($u2.ExitCode -ne 0) {
-            Write-Host "=== MSI uninstall after CLI uninstall failed (exit $($u2.ExitCode)) — log tail ==="
-            if (Test-Path $uninstallLog) { Get-Content $uninstallLog -Tail 120 }
+            Write-Host "=== MSI uninstall after CLI uninstall failed (exit $($u2.ExitCode)) — relevant log lines ==="
+            Show-MsiLogErrors $uninstallLog
             throw "msiexec /x after CLI uninstall failed with exit code $($u2.ExitCode)"
           }
           if (Test-Path $installedExe) { throw "Binary remained after CLI + MSI uninstall" }
