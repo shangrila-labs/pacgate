@@ -764,6 +764,7 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
             let (bytes_in, parsed_resp, resp_leftover) = if is_connect {
                 let mut head_bytes = build_connect_request(
                     &req.target.authority(),
+                    &req.headers,
                     current_auth_header.as_ref().map(|s| s.as_str()),
                 );
                 let head_len = head_bytes.len() as u64;
@@ -1417,12 +1418,30 @@ enum HopOutcome {
     Responded,
 }
 
-fn build_connect_request(authority: &str, negotiate_b64: Option<&str>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256 + negotiate_b64.map_or(0, str::len));
+fn build_connect_request(
+    authority: &str,
+    client_headers: &[HttpHeader],
+    negotiate_b64: Option<&str>,
+) -> Vec<u8> {
+    let user_agent = client_headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("user-agent"))
+        .map(|h| h.value.as_slice())
+        .filter(|v| !v.is_empty());
+
+    let mut out = Vec::with_capacity(
+        256 + user_agent.map_or(0, |v| v.len().saturating_add(14))
+            + negotiate_b64.map_or(0, str::len),
+    );
     let _ = write!(
         out,
         "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
     );
+    if let Some(ua) = user_agent {
+        out.extend_from_slice(b"User-Agent: ");
+        out.extend_from_slice(ua);
+        out.extend_from_slice(b"\r\n");
+    }
     if let Some(b64) = negotiate_b64 {
         let _ = write!(out, "Proxy-Authorization: Negotiate {b64}\r\n");
     }
