@@ -1582,3 +1582,51 @@ fn reframes_close_delimited_response_as_chunked_and_omits_terminator_on_upstream
 
     t_origin.join().unwrap();
 }
+
+#[test]
+fn forwards_connect_user_agent_without_leaking_sensitive_headers() {
+    let mock_swg = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_swg_addr = mock_swg.local_addr().unwrap();
+
+    let t_swg = thread::spawn(move || {
+        let (mut s, _) = mock_swg.accept().unwrap();
+        let h = read_head(&mut s, 8192).unwrap();
+        let head = String::from_utf8_lossy(&h.head);
+        assert!(
+            head.starts_with("CONNECT ghcr.io:443 HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("User-Agent: curl/8.14.1\r\n"), "{head}");
+        assert!(!head.contains("Cookie:"), "{head}");
+        assert!(!head.contains("Authorization:"), "{head}");
+        s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .unwrap();
+    });
+
+    let proxy = start_test_proxy(
+        ProxyConfig::default(),
+        MockPac {
+            result: Ok(vec![ProxyHop::HttpProxy {
+                host: "swg.corp.example".to_owned(),
+                port: 8080,
+            }]),
+        },
+        MockDns::new(&[], Arc::new(AtomicUsize::new(0))),
+        MockAuth {
+            mode: MockAuthMode::NoCredentials,
+            calls: Arc::new(AtomicUsize::new(0)),
+            spns: Arc::new(Mutex::new(Vec::new())),
+        },
+        MapDialer::new(&[("swg.corp.example", 8080, mock_swg_addr)]),
+    );
+
+    let resp = send_raw_and_read_all(
+        proxy.addr,
+        b"CONNECT ghcr.io:443 HTTP/1.1\r\nHost: ghcr.io:443\r\nUser-Agent: curl/8.14.1\r\nCookie: secret=1\r\nAuthorization: Bearer tok\r\n\r\n",
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 200 Connection Established\r\n"),
+        "{resp}"
+    );
+    t_swg.join().unwrap();
+}
