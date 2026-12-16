@@ -1799,28 +1799,13 @@ fn write_file_atomically(path: &Path, content: &str) -> Result<(), SetupError> {
     }
     drop(file);
 
-    // On Windows, `fs::rename` does not overwrite an existing destination; replace cleanly.
-    if cfg!(windows) && path.exists() {
-        let bak = path.with_file_name(format!(".{file_name}.{nonce}.bak"));
-        let _ = fs::remove_file(&bak);
-        if fs::rename(path, &bak).is_ok() {
-            if let Err(e) = fs::rename(&tmp_path, path) {
-                let _ = fs::rename(&bak, path);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(SetupError::Io(format!(
-                    "failed to replace '{}': {e}",
-                    path.display()
-                )));
-            }
-            let _ = fs::remove_file(&bak);
-            return Ok(());
-        }
-    }
-
+    // Single-step atomic replacement on both POSIX (`rename(2)`) and Windows NTFS
+    // (`SetFileInformationByHandle` / `MoveFileExW` with `ReplaceIfExists = TRUE` inside
+    // `std::fs::rename`), ensuring `install-state.ini` and `.wslconfig` are never absent.
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(SetupError::Io(format!(
-            "failed to move staging file into '{}': {e}",
+            "failed to replace '{}': {e}",
             path.display()
         )));
     }
@@ -4354,5 +4339,26 @@ mod tests {
                 .get("Ubuntu-26.04"),
             Some(&8118)
         );
+    }
+
+    #[test]
+    fn write_file_atomically_overwrites_existing_file_cleanly() {
+        let tmp = TempTestDir::new("atomic_overwrite");
+        let target = tmp.0.join("install-state.ini");
+        super::write_file_atomically(&target, "schema=1\nport=3128\n").expect("first write");
+        assert_eq!(
+            fs::read_to_string(&target).expect("read 1"),
+            "schema=1\nport=3128\n"
+        );
+        super::write_file_atomically(&target, "schema=1\nport=8118\n").expect("overwrite");
+        assert_eq!(
+            fs::read_to_string(&target).expect("read 2"),
+            "schema=1\nport=8118\n"
+        );
+        let entries: Vec<String> = fs::read_dir(&tmp.0)
+            .expect("readdir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["install-state.ini".to_owned()]);
     }
 }
