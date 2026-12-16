@@ -243,11 +243,29 @@ where
     } else {
         None
     };
-    let target_distros = if wsl_available {
+    let (installed_distros, target_distros) = if wsl_available {
         let installed = wsl.list_distros()?;
-        select_target_wsl_distros(&installed, &opts.wsl_distro)?
+        let mut targets = select_target_wsl_distros(&installed, &opts.wsl_distro)?;
+        // Migrate any still-installed previously managed WSL distros whenever the listener port
+        // changed or a previous port migration did not finish updating that distro.
+        if let Some(ref prev) = existing_manifest {
+            for prev_distro in &prev.configured_wsl_distros {
+                if let Some(found) = installed.iter().find(|d| {
+                    d.name.eq_ignore_ascii_case(prev_distro)
+                        && !pacgate_core::setup::env_block::is_internal_wsl_distro(&d.name)
+                }) && !targets.iter().any(|t| t.eq_ignore_ascii_case(&found.name))
+                {
+                    let needs_migration = prev.port != port
+                        || !wsl.check_distro_proxy(&found.name, port).unwrap_or(false);
+                    if needs_migration {
+                        targets.push(found.name.clone());
+                    }
+                }
+            }
+        }
+        (installed, targets)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     let same_exe = paths_refer_to_same_file(&ctx.current_exe, &target_exe);
@@ -349,11 +367,32 @@ where
         env!("CARGO_PKG_VERSION")
     );
 
+    // Initialize incremental recovery manifest from existing baseline (if upgrading) or fresh state,
+    // and checkpoint it BEFORE every host mutation so any mid-install failure remains cleanly
+    // reversible by `pacgate uninstall` and never corrupts the pre-pacgate baseline on retry.
+    let mut working_manifest = existing_manifest.clone().unwrap_or(InstallManifest {
+        schema: MANIFEST_SCHEMA_VERSION,
+        installed_exe: target_exe_str.to_owned(),
+        port,
+        path_added_dir: None,
+        env_managed: false,
+        orig_http_proxy: None,
+        orig_http_proxy_kind: None,
+        orig_https_proxy: None,
+        orig_https_proxy_kind: None,
+        orig_no_proxy: None,
+        orig_no_proxy_kind: None,
+        wslconfig_managed: false,
+        wslconfig_snapshot: WslConfigSnapshot::default(),
+        configured_wsl_distros: Vec::new(),
+    });
+    let prev_port = existing_manifest.as_ref().map_or(port, |m| m.port);
+
     // 1. Stop existing task before swapping binary or updating task XML.
     if existing_task != TaskState::NotInstalled {
         let _ = writeln!(out, "[1/6] Stopping existing '{DEFAULT_TASK_NAME}' task...");
         let _ = scheduler.stop_task(DEFAULT_TASK_NAME);
-        wait_for_port_stopped(probe, port, Duration::from_secs(3));
+        wait_for_port_stopped(probe, prev_port, Duration::from_secs(3));
     } else {
         let _ = writeln!(out, "[1/6] No prior '{DEFAULT_TASK_NAME}' task running.");
     }
@@ -365,6 +404,8 @@ where
     } else {
         let _ = writeln!(out, "[2/6] Registering binary in place: {target_exe_str}");
     }
+    working_manifest.installed_exe = target_exe_str.to_owned();
+    persist_manifest(&ctx.manifest_path(), &working_manifest)?;
 
     // 3. Register and start per-user headless Scheduled Task.
     let _ = writeln!(
@@ -376,7 +417,6 @@ where
 
     // 4. Update HKCU\Environment (User PATH + HTTP_PROXY/HTTPS_PROXY/NO_PROXY) + broadcast.
     let mut env_changed = false;
-    let mut path_added_dir: Option<String> = None;
 
     if !opts.no_path {
         let mut working_path_val = cur_path_entry
@@ -389,10 +429,11 @@ where
 
         // If upgrading to a different install directory, remove the previous pacgate PATH entry
         // so upgrades never leave stale directories behind.
-        if let Some(ref prev) = existing_manifest
-            && let Some(ref prev_dir) = prev.path_added_dir
-            && !prev_dir.eq_ignore_ascii_case(install_dir_str)
-        {
+        let moved_install_dir = working_manifest
+            .path_added_dir
+            .as_deref()
+            .is_some_and(|prev_dir| !prev_dir.eq_ignore_ascii_case(install_dir_str));
+        if moved_install_dir && let Some(ref prev_dir) = working_manifest.path_added_dir {
             let cleaned = remove_windows_path(&working_path_val, prev_dir);
             if cleaned != working_path_val {
                 working_path_val = cleaned;
@@ -409,6 +450,13 @@ where
             install_dir_str,
         );
         if added || env_changed {
+            if added {
+                working_manifest.path_added_dir = Some(install_dir_str.to_owned());
+            } else if moved_install_dir {
+                working_manifest.path_added_dir = None;
+            }
+            // Checkpoint PATH recovery metadata BEFORE mutating HKCU\Environment\Path.
+            persist_manifest(&ctx.manifest_path(), &working_manifest)?;
             env_store.set_var(
                 "Path",
                 &EnvEntry {
@@ -418,19 +466,22 @@ where
             )?;
             env_changed = true;
         }
-        if added {
-            path_added_dir = Some(install_dir_str.to_owned());
-        } else if let Some(ref prev) = existing_manifest
-            && prev
-                .path_added_dir
-                .as_deref()
-                .is_some_and(|d| d.eq_ignore_ascii_case(install_dir_str))
-        {
-            path_added_dir = Some(install_dir_str.to_owned());
-        }
     }
 
     if !opts.no_env {
+        if !working_manifest.env_managed {
+            working_manifest.env_managed = true;
+            working_manifest.orig_http_proxy = cur_http_entry.as_ref().map(|e| e.value.clone());
+            working_manifest.orig_http_proxy_kind = cur_http_entry.as_ref().map(|e| e.kind);
+            working_manifest.orig_https_proxy = cur_https_entry.as_ref().map(|e| e.value.clone());
+            working_manifest.orig_https_proxy_kind = cur_https_entry.as_ref().map(|e| e.kind);
+            working_manifest.orig_no_proxy = cur_no_proxy_entry.as_ref().map(|e| e.value.clone());
+            working_manifest.orig_no_proxy_kind = cur_no_proxy_entry.as_ref().map(|e| e.kind);
+        }
+        working_manifest.port = port;
+        // Checkpoint original environment values, registry kinds, and new port BEFORE overwriting them.
+        persist_manifest(&ctx.manifest_path(), &working_manifest)?;
+
         let merged_no_proxy = merge_no_proxy(cur_no_proxy_entry.as_ref().map(|e| e.value.as_str()));
         env_store.set_var(
             "HTTP_PROXY",
@@ -467,12 +518,16 @@ where
     }
 
     // 5. Configure .wslconfig and targeted WSL2 Linux distros (when WSL is present).
-    let mut wslconfig_managed = false;
-    let mut wslconfig_snapshot = WslConfigSnapshot::default();
-    let mut configured_distros: Vec<String> = Vec::new();
     let mut wsl_mutated = false;
 
     if opts.no_wsl {
+        if prev_port != port && !working_manifest.configured_wsl_distros.is_empty() {
+            let _ = writeln!(
+                out,
+                "[WARN] Port changed from {prev_port} to {port} with --no-wsl; previously configured WSL distro(s) [{}] still point to {prev_port}.",
+                working_manifest.configured_wsl_distros.join(", ")
+            );
+        }
         let _ = writeln!(out, "[5/6] Skipping WSL2 configuration (--no-wsl).");
     } else if !wsl_available {
         let _ = writeln!(
@@ -481,8 +536,19 @@ where
         );
     } else {
         if let Some(merged) = wslconfig_merge {
-            wslconfig_managed = true;
-            wslconfig_snapshot = merged.snapshot;
+            if !working_manifest.wslconfig_managed {
+                working_manifest.wslconfig_managed = true;
+                working_manifest.wslconfig_snapshot = merged.snapshot;
+            } else if !working_manifest.wslconfig_snapshot.managed_networking_mode
+                && merged.snapshot.managed_networking_mode
+            {
+                working_manifest.wslconfig_snapshot.managed_networking_mode = true;
+                working_manifest.wslconfig_snapshot.orig_networking_mode =
+                    merged.snapshot.orig_networking_mode;
+            }
+            // Checkpoint .wslconfig baseline BEFORE writing to disk.
+            persist_manifest(&ctx.manifest_path(), &working_manifest)?;
+
             if merged.changed {
                 if existing_wslconfig.is_some() && !ctx.wslconfig_backup_path().exists() {
                     fs::copy(ctx.wslconfig_path(), ctx.wslconfig_backup_path()).map_err(|e| {
@@ -502,6 +568,15 @@ where
             );
         }
 
+        // Prune distros that were uninstalled externally when migrating on a port change.
+        if prev_port != port {
+            working_manifest.configured_wsl_distros.retain(|d| {
+                installed_distros
+                    .iter()
+                    .any(|inst| inst.name.eq_ignore_ascii_case(d))
+            });
+        }
+
         if target_distros.is_empty() {
             let _ = writeln!(
                 out,
@@ -509,46 +584,26 @@ where
             );
         } else {
             for distro in &target_distros {
+                if !working_manifest
+                    .configured_wsl_distros
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(distro))
+                {
+                    working_manifest.configured_wsl_distros.push(distro.clone());
+                }
+                // Checkpoint distro membership BEFORE mutating guest files so partial writes can
+                // always be reverted cleanly by `pacgate uninstall`.
+                persist_manifest(&ctx.manifest_path(), &working_manifest)?;
                 wsl.apply_distro_proxy(distro, port)?;
-                configured_distros.push(distro.clone());
                 wsl_mutated = true;
                 let _ = writeln!(out, "      Configured WSL2 distro '{distro}'.");
             }
         }
     }
 
-    // 6. Persist install-state.ini preserving pre-pacgate baseline across upgrades.
-    let this_run_manifest = InstallManifest {
-        schema: MANIFEST_SCHEMA_VERSION,
-        installed_exe: target_exe_str.to_owned(),
-        port,
-        path_added_dir: path_added_dir.clone(),
-        env_managed: !opts.no_env,
-        orig_http_proxy: cur_http_entry.map(|e| e.value),
-        orig_https_proxy: cur_https_entry.map(|e| e.value),
-        orig_no_proxy: cur_no_proxy_entry.map(|e| e.value),
-        wslconfig_managed,
-        wslconfig_snapshot,
-        configured_wsl_distros: configured_distros.clone(),
-    };
-    let final_manifest = match existing_manifest {
-        Some(prev) => {
-            let mut merged = prev.merge_for_upgrade(&this_run_manifest);
-            // If install directory moved and we cleaned the old PATH entry, track the new one.
-            if !opts.no_path
-                && prev
-                    .path_added_dir
-                    .as_deref()
-                    .is_some_and(|d| !d.eq_ignore_ascii_case(install_dir_str))
-            {
-                merged.path_added_dir = path_added_dir;
-            }
-            merged
-        }
-        None => this_run_manifest,
-    };
-    let manifest_text = final_manifest.serialize()?;
-    write_file_atomically(&ctx.manifest_path(), &manifest_text)?;
+    // 6. Final manifest checkpoint confirming complete state.
+    working_manifest.port = port;
+    persist_manifest(&ctx.manifest_path(), &working_manifest)?;
     let _ = writeln!(
         out,
         "[6/6] Saved install manifest to {}.",
@@ -716,7 +771,7 @@ where
         return Ok(ExitCode::SUCCESS);
     };
 
-    // 2. Revert HKCU\Environment and User PATH.
+    // 2. Revert HKCU\Environment and User PATH (restoring original registry value kinds).
     let mut env_changed = false;
     let managed_proxy_url = loopback_proxy_url(manifest.port);
 
@@ -726,6 +781,7 @@ where
             "HTTP_PROXY",
             &managed_proxy_url,
             manifest.orig_http_proxy.as_deref(),
+            manifest.orig_http_proxy_kind,
         )? {
             env_changed = true;
         }
@@ -734,17 +790,19 @@ where
             "HTTPS_PROXY",
             &managed_proxy_url,
             manifest.orig_https_proxy.as_deref(),
+            manifest.orig_https_proxy_kind,
         )? {
             env_changed = true;
         }
         if let Some(cur_no) = env_store.get_var("NO_PROXY")? {
+            let target_kind = manifest.orig_no_proxy_kind.unwrap_or(cur_no.kind);
             match revert_no_proxy(&cur_no.value, manifest.orig_no_proxy.as_deref()) {
-                Some(reverted) if reverted != cur_no.value => {
+                Some(reverted) if reverted != cur_no.value || target_kind != cur_no.kind => {
                     env_store.set_var(
                         "NO_PROXY",
                         &EnvEntry {
                             value: reverted,
-                            kind: cur_no.kind,
+                            kind: target_kind,
                         },
                     )?;
                     env_changed = true;
@@ -868,8 +926,13 @@ where
 }
 
 /// Executes `pacgate status`, reporting health of binary, task, listener, User env, and WSL2.
+///
+/// Uses the manifest port by default when neither an HKLM `ListenPort` lock nor an explicit
+/// CLI `--port` override is present, while still flagging policy/CLI port drift.
+#[allow(clippy::too_many_arguments)]
 pub fn run_status<E, T, Wsl, P, Out>(
     resolved: &ResolvedPolicy,
+    cli_port_override: Option<u16>,
     ctx: &SetupContext,
     env_store: &E,
     scheduler: &T,
@@ -885,7 +948,11 @@ where
     Out: Write,
 {
     let manifest = load_manifest_if_exists(&ctx.manifest_path())?;
-    let port = resolved.config.port;
+    let port = if resolved.locked.listen_port || cli_port_override.is_some() {
+        resolved.config.port
+    } else {
+        manifest.as_ref().map_or(resolved.config.port, |m| m.port)
+    };
     let expected_proxy = loopback_proxy_url(port);
     let mut healthy = true;
 
@@ -921,7 +988,7 @@ where
                 healthy = false;
                 let _ = writeln!(
                     out,
-                    "  [WARN] Manifest port ({}) differs from active policy port ({port}); re-run 'pacgate install'.",
+                    "  [WARN] Manifest port ({}) differs from active policy/requested port ({port}); re-run 'pacgate install'.",
                     m.port
                 );
             }
@@ -1301,6 +1368,7 @@ fn revert_single_proxy_var<E: UserEnvStore>(
     name: &str,
     managed_url: &str,
     original: Option<&str>,
+    original_kind: Option<EnvValueKind>,
 ) -> Result<bool, SetupError> {
     let Some(cur) = env_store.get_var(name)? else {
         return Ok(false);
@@ -1315,7 +1383,7 @@ fn revert_single_proxy_var<E: UserEnvStore>(
                 name,
                 &EnvEntry {
                     value: orig.to_owned(),
-                    kind: cur.kind,
+                    kind: original_kind.unwrap_or(cur.kind),
                 },
             )?;
         }
@@ -1395,6 +1463,11 @@ fn wait_for_port_stopped<P: LoopbackProbe>(probe: &P, port: u16, timeout: Durati
     while probe.is_listening(port) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(150));
     }
+}
+
+fn persist_manifest(path: &Path, manifest: &InstallManifest) -> Result<(), SetupError> {
+    let serialized = manifest.serialize()?;
+    write_file_atomically(path, &serialized)
 }
 
 fn load_manifest_if_exists(path: &Path) -> Result<Option<InstallManifest>, SetupError> {
@@ -2118,6 +2191,7 @@ mod tests {
         available: bool,
         distros: Vec<WslDistroInfo>,
         configured_ports: Mutex<HashMap<String, u16>>,
+        fail_apply_for: Mutex<Option<String>>,
         shutdowns: AtomicUsize,
     }
 
@@ -2138,6 +2212,7 @@ mod tests {
                     },
                 ],
                 configured_ports: Mutex::new(HashMap::new()),
+                fail_apply_for: Mutex::new(None),
                 shutdowns: AtomicUsize::new(0),
             }
         }
@@ -2153,6 +2228,17 @@ mod tests {
         }
 
         fn apply_distro_proxy(&self, distro: &str, port: u16) -> Result<(), SetupError> {
+            if self
+                .fail_apply_for
+                .lock()
+                .expect("lock")
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(distro))
+            {
+                return Err(SetupError::WslFailure(format!(
+                    "injected apply failure for '{distro}'"
+                )));
+            }
             self.configured_ports
                 .lock()
                 .expect("lock")
@@ -2314,10 +2400,15 @@ mod tests {
         let tmp = TempTestDir::new("lifecycle");
         let ctx = make_ctx(&tmp.0);
 
-        // Pre-existing user state: REG_EXPAND_SZ Path, custom NO_PROXY, and custom .wslconfig.
+        // Pre-existing user state: REG_EXPAND_SZ Path, REG_EXPAND_SZ HTTP_PROXY & NO_PROXY, and custom .wslconfig.
         let env = MockEnv::new(true);
         env.seed("Path", r"%USERPROFILE%\bin", EnvValueKind::ExpandSz);
-        env.seed("NO_PROXY", ".internal.corp", EnvValueKind::Sz);
+        env.seed(
+            "HTTP_PROXY",
+            "http://%PROXY_HOST%:8080",
+            EnvValueKind::ExpandSz,
+        );
+        env.seed("NO_PROXY", "%CORP_BYPASS%", EnvValueKind::ExpandSz);
         let original_wslconfig = "[wsl2]\nmemory=12GB\nnetworkingMode=nat\nautoProxy=true\n";
         fs::write(ctx.wslconfig_path(), original_wslconfig).expect("write .wslconfig");
 
@@ -2374,7 +2465,7 @@ mod tests {
         );
         assert_eq!(
             env.get("NO_PROXY").expect("NO_PROXY").value,
-            ".internal.corp,localhost,127.0.0.1,::1"
+            "%CORP_BYPASS%,localhost,127.0.0.1,::1"
         );
         assert!(ctx.wslconfig_backup_path().is_file());
         let wsl_after = fs::read_to_string(ctx.wslconfig_path()).expect("read .wslconfig");
@@ -2397,8 +2488,17 @@ mod tests {
 
         // Status reports healthy.
         let mut st_out = Vec::new();
-        let st_rc = run_status(&resolved_v1, &ctx, &env, &sched, &wsl, &probe, &mut st_out)
-            .expect("status");
+        let st_rc = run_status(
+            &resolved_v1,
+            None,
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &mut st_out,
+        )
+        .expect("status");
         assert_eq!(st_rc, ExitCode::SUCCESS);
 
         // 2. Upgrade in-place with new binary bytes & HKLM-mandated port 3129!
@@ -2452,7 +2552,7 @@ mod tests {
                 .contains("--port 3129")
         );
 
-        // 3. Uninstall must revert to the ORIGINAL pre-pacgate baseline (NOT the intermediate 3128 upgrade!).
+        // 3. Uninstall must revert to the ORIGINAL pre-pacgate baseline AND original REG_EXPAND_SZ kinds!
         let uninst_opts = UninstallCliOptions {
             yes: true,
             restart_wsl: true,
@@ -2478,12 +2578,13 @@ mod tests {
             sched.query_task("pacgate").expect("query"),
             TaskState::NotInstalled
         );
-        assert_eq!(env.get("HTTP_PROXY"), None);
+        let reverted_http = env.get("HTTP_PROXY").expect("orig HTTP_PROXY restored");
+        assert_eq!(reverted_http.value, "http://%PROXY_HOST%:8080");
+        assert_eq!(reverted_http.kind, EnvValueKind::ExpandSz);
         assert_eq!(env.get("HTTPS_PROXY"), None);
-        assert_eq!(
-            env.get("NO_PROXY").expect("orig NO_PROXY").value,
-            ".internal.corp"
-        );
+        let reverted_no = env.get("NO_PROXY").expect("orig NO_PROXY");
+        assert_eq!(reverted_no.value, "%CORP_BYPASS%");
+        assert_eq!(reverted_no.kind, EnvValueKind::ExpandSz);
         let reverted_path = env.get("Path").expect("reverted Path");
         assert_eq!(reverted_path.kind, EnvValueKind::ExpandSz);
         assert_eq!(reverted_path.value, r"%USERPROFILE%\bin");
@@ -2497,8 +2598,17 @@ mod tests {
 
         // Status after uninstall reports unhealthy (FAILURE).
         st_out.clear();
-        let st_after = run_status(&resolved_v2, &ctx, &env, &sched, &wsl, &probe, &mut st_out)
-            .expect("status");
+        let st_after = run_status(
+            &resolved_v2,
+            None,
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &mut st_out,
+        )
+        .expect("status");
         assert_eq!(st_after, ExitCode::FAILURE);
     }
 
@@ -2691,5 +2801,326 @@ mod tests {
         let unc = strip_windows_verbatim_drive_prefix(r"\\?\UNC\server\share\pacgate.exe");
         assert_eq!(unc, r"\\?\UNC\server\share\pacgate.exe");
         assert!(validate_windows_exe_path(unc).is_err());
+    }
+
+    #[test]
+    fn mid_install_wsl_failure_checkpoints_recovery_manifest_for_clean_uninstall_and_retry() {
+        let tmp = TempTestDir::new("midfail");
+        let ctx = make_ctx(&tmp.0);
+
+        let env = MockEnv::new(true);
+        env.seed("Path", r"%USERPROFILE%\bin", EnvValueKind::ExpandSz);
+        env.seed(
+            "HTTP_PROXY",
+            "http://%OLD_PROXY%:8080",
+            EnvValueKind::ExpandSz,
+        );
+        let original_wsl = "[wsl2]\nnetworkingMode=nat\nautoProxy=true\n";
+        fs::write(ctx.wslconfig_path(), original_wsl).expect("write .wslconfig");
+
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl::with_ubuntu();
+        *wsl.fail_apply_for.lock().expect("lock") = Some("Ubuntu-26.04".to_owned());
+        let probe = MockProbe(listening);
+
+        let resolved = resolve_policy(None, CliOverrides::default()).expect("policy");
+        let opts = InstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+
+        // First install fails mid-way inside `wsl.apply_distro_proxy`.
+        let err = run_install(
+            &opts, &resolved, "test-os", &ctx, &env, &sched, &wsl, &probe, &DummyPac, DummyDns,
+            &DummyAuth, &mut stdin, &mut out,
+        )
+        .expect_err("injected WSL failure must error");
+        assert!(matches!(err, SetupError::WslFailure(_)));
+        assert!(
+            ctx.manifest_path().is_file(),
+            "recovery manifest must already be persisted before mutations"
+        );
+
+        // Retrying after clearing the failure must NOT overwrite the pre-pacgate baseline!
+        *wsl.fail_apply_for.lock().expect("lock") = None;
+        let rc_retry = run_install(
+            &opts, &resolved, "test-os", &ctx, &env, &sched, &wsl, &probe, &DummyPac, DummyDns,
+            &DummyAuth, &mut stdin, &mut out,
+        )
+        .expect("retry install");
+        assert_eq!(rc_retry, ExitCode::SUCCESS);
+
+        // Uninstalling must restore the exact original pre-pacgate baseline (before the failed attempt).
+        let uninst = UninstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            ..UninstallCliOptions::default()
+        };
+        let u_rc = run_uninstall(
+            &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+        )
+        .expect("uninstall after retry");
+        assert_eq!(u_rc, ExitCode::SUCCESS);
+
+        let restored_http = env.get("HTTP_PROXY").expect("original HTTP_PROXY restored");
+        assert_eq!(restored_http.value, "http://%OLD_PROXY%:8080");
+        assert_eq!(restored_http.kind, EnvValueKind::ExpandSz);
+        assert_eq!(env.get("Path").expect("Path").value, r"%USERPROFILE%\bin");
+        let restored_wsl = fs::read_to_string(ctx.wslconfig_path()).expect("read .wslconfig");
+        assert!(restored_wsl.contains("networkingMode=nat"));
+        assert!(restored_wsl.contains("autoProxy=true"));
+    }
+
+    #[test]
+    fn status_defaults_to_installed_manifest_port_and_detects_hklm_port_drift() {
+        let tmp = TempTestDir::new("statusport");
+        let ctx = make_ctx(&tmp.0);
+        let env = MockEnv::new(false);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl::with_ubuntu();
+        let probe = MockProbe(listening);
+
+        // Install on custom non-default port 8118 without HKLM overrides.
+        let resolved_install = resolve_policy(
+            None,
+            CliOverrides {
+                listen_port: Some(8118),
+                ..CliOverrides::default()
+            },
+        )
+        .expect("policy 8118");
+        let opts = InstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        assert_eq!(
+            run_install(
+                &opts,
+                &resolved_install,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("install 8118"),
+            ExitCode::SUCCESS
+        );
+
+        // Plain `pacgate status` (no --port, no HKLM lock) uses manifest port 8118 -> healthy.
+        let resolved_default = resolve_policy(None, CliOverrides::default()).expect("default");
+        let mut st_out = Vec::new();
+        assert_eq!(
+            run_status(
+                &resolved_default,
+                None,
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &mut st_out,
+            )
+            .expect("status default"),
+            ExitCode::SUCCESS
+        );
+
+        // Explicit `pacgate status --port 3128` detects mismatch -> FAILURE.
+        st_out.clear();
+        assert_eq!(
+            run_status(
+                &resolved_default,
+                Some(3128),
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &mut st_out,
+            )
+            .expect("status explicit mismatch"),
+            ExitCode::FAILURE
+        );
+
+        // HKLM policy locking ListenPort = 3129 detects drift -> FAILURE.
+        let resolved_hklm = resolve_policy(
+            Some(HklmPolicyOverrides {
+                listen_port: Some(3129),
+                ..HklmPolicyOverrides::default()
+            }),
+            CliOverrides::default(),
+        )
+        .expect("hklm 3129");
+        st_out.clear();
+        assert_eq!(
+            run_status(
+                &resolved_hklm,
+                None,
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &mut st_out,
+            )
+            .expect("status hklm drift"),
+            ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn port_change_migrates_all_previously_managed_wsl_distros() {
+        let tmp = TempTestDir::new("migratewsl");
+        let ctx = make_ctx(&tmp.0);
+        let env = MockEnv::new(true);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl {
+            available: true,
+            distros: vec![
+                WslDistroInfo {
+                    name: "Ubuntu-26.04".to_owned(),
+                    is_default: true,
+                    version: 2,
+                },
+                WslDistroInfo {
+                    name: "Debian".to_owned(),
+                    is_default: false,
+                    version: 2,
+                },
+                WslDistroInfo {
+                    name: "docker-desktop".to_owned(),
+                    is_default: false,
+                    version: 2,
+                },
+            ],
+            configured_ports: Mutex::new(HashMap::new()),
+            fail_apply_for: Mutex::new(None),
+            shutdowns: AtomicUsize::new(0),
+        };
+        let probe = MockProbe(listening);
+
+        // Initial install configures ALL user distros on port 3128.
+        let resolved_3128 = resolve_policy(None, CliOverrides::default()).expect("3128");
+        let opts_all = InstallCliOptions {
+            wsl_distro: WslDistroTarget::All,
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        assert_eq!(
+            run_install(
+                &opts_all,
+                &resolved_3128,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("install all 3128"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            wsl.configured_ports
+                .lock()
+                .expect("lock")
+                .get("Ubuntu-26.04"),
+            Some(&3128)
+        );
+        assert_eq!(
+            wsl.configured_ports.lock().expect("lock").get("Debian"),
+            Some(&3128)
+        );
+
+        // Later install changes port to 3129 WITHOUT passing `--wsl-distro all`:
+        // BOTH previously managed distros must be migrated to 3129!
+        let resolved_3129 = resolve_policy(
+            None,
+            CliOverrides {
+                listen_port: Some(3129),
+                ..CliOverrides::default()
+            },
+        )
+        .expect("3129");
+        let opts_default_only = InstallCliOptions {
+            wsl_distro: WslDistroTarget::DefaultOnly,
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        assert_eq!(
+            run_install(
+                &opts_default_only,
+                &resolved_3129,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("migrate port 3129"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            wsl.configured_ports
+                .lock()
+                .expect("lock")
+                .get("Ubuntu-26.04"),
+            Some(&3129)
+        );
+        assert_eq!(
+            wsl.configured_ports.lock().expect("lock").get("Debian"),
+            Some(&3129)
+        );
+
+        // Plain status checks manifest port 3129 across both distros -> healthy.
+        let mut st_out = Vec::new();
+        assert_eq!(
+            run_status(
+                &resolved_3128,
+                None,
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &mut st_out,
+            )
+            .expect("status after migration"),
+            ExitCode::SUCCESS
+        );
     }
 }

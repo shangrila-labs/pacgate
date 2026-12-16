@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 
 use crate::error::SetupError;
 
+use super::EnvValueKind;
 use super::env_block::validate_wsl_distro_name;
 use super::wslconfig::WslConfigSnapshot;
 
@@ -26,8 +27,11 @@ pub struct InstallManifest {
     pub path_added_dir: Option<String>,
     pub env_managed: bool,
     pub orig_http_proxy: Option<String>,
+    pub orig_http_proxy_kind: Option<EnvValueKind>,
     pub orig_https_proxy: Option<String>,
+    pub orig_https_proxy_kind: Option<EnvValueKind>,
     pub orig_no_proxy: Option<String>,
+    pub orig_no_proxy_kind: Option<EnvValueKind>,
     pub wslconfig_managed: bool,
     pub wslconfig_snapshot: WslConfigSnapshot,
     pub configured_wsl_distros: Vec<String>,
@@ -55,11 +59,20 @@ impl InstallManifest {
         if let Some(ref v) = self.orig_http_proxy {
             write_escaped_kv(&mut out, "orig_http_proxy", v)?;
         }
+        if let Some(kind) = self.orig_http_proxy_kind {
+            let _ = writeln!(out, "orig_http_proxy_kind={}", env_kind_as_str(kind));
+        }
         if let Some(ref v) = self.orig_https_proxy {
             write_escaped_kv(&mut out, "orig_https_proxy", v)?;
         }
+        if let Some(kind) = self.orig_https_proxy_kind {
+            let _ = writeln!(out, "orig_https_proxy_kind={}", env_kind_as_str(kind));
+        }
         if let Some(ref v) = self.orig_no_proxy {
             write_escaped_kv(&mut out, "orig_no_proxy", v)?;
+        }
+        if let Some(kind) = self.orig_no_proxy_kind {
+            let _ = writeln!(out, "orig_no_proxy_kind={}", env_kind_as_str(kind));
         }
         let _ = writeln!(out, "wslconfig_managed={}", self.wslconfig_managed);
         let _ = writeln!(out, "wslconfig_existed={}", self.wslconfig_snapshot.existed);
@@ -92,8 +105,11 @@ impl InstallManifest {
         let mut path_added_dir: Option<String> = None;
         let mut env_managed = false;
         let mut orig_http_proxy: Option<String> = None;
+        let mut orig_http_proxy_kind: Option<EnvValueKind> = None;
         let mut orig_https_proxy: Option<String> = None;
+        let mut orig_https_proxy_kind: Option<EnvValueKind> = None;
         let mut orig_no_proxy: Option<String> = None;
+        let mut orig_no_proxy_kind: Option<EnvValueKind> = None;
         let mut wslconfig_managed = false;
         let mut wslconfig_existed = false;
         let mut wsl_managed_networking_mode = true;
@@ -140,8 +156,11 @@ impl InstallManifest {
                 "path_added_dir" => path_added_dir = Some(val),
                 "env_managed" => env_managed = parse_bool(&val, key)?,
                 "orig_http_proxy" => orig_http_proxy = Some(val),
+                "orig_http_proxy_kind" => orig_http_proxy_kind = Some(parse_env_kind(&val, key)?),
                 "orig_https_proxy" => orig_https_proxy = Some(val),
+                "orig_https_proxy_kind" => orig_https_proxy_kind = Some(parse_env_kind(&val, key)?),
                 "orig_no_proxy" => orig_no_proxy = Some(val),
+                "orig_no_proxy_kind" => orig_no_proxy_kind = Some(parse_env_kind(&val, key)?),
                 "wslconfig_managed" => wslconfig_managed = parse_bool(&val, key)?,
                 "wslconfig_existed" => wslconfig_existed = parse_bool(&val, key)?,
                 "wsl_managed_networking_mode" => {
@@ -186,8 +205,11 @@ impl InstallManifest {
             path_added_dir,
             env_managed,
             orig_http_proxy,
+            orig_http_proxy_kind,
             orig_https_proxy,
+            orig_https_proxy_kind,
             orig_no_proxy,
+            orig_no_proxy_kind,
             wslconfig_managed,
             wslconfig_snapshot: WslConfigSnapshot {
                 existed: wslconfig_existed,
@@ -212,19 +234,33 @@ impl InstallManifest {
             }
         }
 
-        let (env_managed, orig_http_proxy, orig_https_proxy, orig_no_proxy) = if self.env_managed {
+        let (
+            env_managed,
+            orig_http_proxy,
+            orig_http_proxy_kind,
+            orig_https_proxy,
+            orig_https_proxy_kind,
+            orig_no_proxy,
+            orig_no_proxy_kind,
+        ) = if self.env_managed {
             (
                 true,
                 self.orig_http_proxy.clone(),
+                self.orig_http_proxy_kind,
                 self.orig_https_proxy.clone(),
+                self.orig_https_proxy_kind,
                 self.orig_no_proxy.clone(),
+                self.orig_no_proxy_kind,
             )
         } else {
             (
                 next.env_managed,
                 next.orig_http_proxy.clone(),
+                next.orig_http_proxy_kind,
                 next.orig_https_proxy.clone(),
+                next.orig_https_proxy_kind,
                 next.orig_no_proxy.clone(),
+                next.orig_no_proxy_kind,
             )
         };
 
@@ -251,12 +287,32 @@ impl InstallManifest {
             path_added_dir,
             env_managed,
             orig_http_proxy,
+            orig_http_proxy_kind,
             orig_https_proxy,
+            orig_https_proxy_kind,
             orig_no_proxy,
+            orig_no_proxy_kind,
             wslconfig_managed,
             wslconfig_snapshot,
             configured_wsl_distros: distros,
         }
+    }
+}
+
+const fn env_kind_as_str(kind: EnvValueKind) -> &'static str {
+    match kind {
+        EnvValueKind::Sz => "sz",
+        EnvValueKind::ExpandSz => "expand_sz",
+    }
+}
+
+fn parse_env_kind(val: &str, key: &str) -> Result<EnvValueKind, SetupError> {
+    match val {
+        "sz" => Ok(EnvValueKind::Sz),
+        "expand_sz" => Ok(EnvValueKind::ExpandSz),
+        other => Err(SetupError::ManifestCorrupt(format!(
+            "invalid env value kind '{other}' for '{key}'"
+        ))),
     }
 }
 
@@ -319,6 +375,7 @@ fn unescape_val(raw: &str) -> Result<String, SetupError> {
 #[cfg(test)]
 mod tests {
     use super::{InstallManifest, MANIFEST_SCHEMA_VERSION};
+    use crate::setup::EnvValueKind;
     use crate::setup::wslconfig::WslConfigSnapshot;
 
     #[test]
@@ -329,9 +386,12 @@ mod tests {
             port: 3128,
             path_added_dir: Some(r"C:\Users\dev\AppData\Local\Programs\pacgate".to_owned()),
             env_managed: true,
-            orig_http_proxy: None,
+            orig_http_proxy: Some("http://%PROXY_HOST%:8080".to_owned()),
+            orig_http_proxy_kind: Some(EnvValueKind::ExpandSz),
             orig_https_proxy: Some("http://old-proxy.local:8080".to_owned()),
+            orig_https_proxy_kind: Some(EnvValueKind::Sz),
             orig_no_proxy: Some(".internal.example".to_owned()),
+            orig_no_proxy_kind: Some(EnvValueKind::ExpandSz),
             wslconfig_managed: true,
             wslconfig_snapshot: WslConfigSnapshot {
                 existed: true,
@@ -356,9 +416,12 @@ mod tests {
             port: 3128,
             path_added_dir: Some(r"C:\Users\dev\AppData\Local\Programs\pacgate".to_owned()),
             env_managed: true,
-            orig_http_proxy: None,
+            orig_http_proxy: Some("http://%CORP_PROXY%:8080".to_owned()),
+            orig_http_proxy_kind: Some(EnvValueKind::ExpandSz),
             orig_https_proxy: None,
+            orig_https_proxy_kind: None,
             orig_no_proxy: Some(".corp.local".to_owned()),
+            orig_no_proxy_kind: Some(EnvValueKind::Sz),
             wslconfig_managed: true,
             wslconfig_snapshot: WslConfigSnapshot {
                 existed: true,
@@ -371,7 +434,7 @@ mod tests {
         };
 
         // Second install observes pacgate's own 3128 settings as "current"; upgrade merge
-        // MUST keep the original pre-pacgate baseline!
+        // MUST keep the original pre-pacgate baseline and kinds!
         let second_run = InstallManifest {
             schema: MANIFEST_SCHEMA_VERSION,
             installed_exe: r"C:\Users\dev\AppData\Local\Programs\pacgate\pacgate.exe".to_owned(),
@@ -379,8 +442,11 @@ mod tests {
             path_added_dir: None,
             env_managed: true,
             orig_http_proxy: Some("http://127.0.0.1:3128".to_owned()),
+            orig_http_proxy_kind: Some(EnvValueKind::Sz),
             orig_https_proxy: Some("http://127.0.0.1:3128".to_owned()),
+            orig_https_proxy_kind: Some(EnvValueKind::Sz),
             orig_no_proxy: Some(".corp.local,localhost,127.0.0.1,::1".to_owned()),
+            orig_no_proxy_kind: Some(EnvValueKind::Sz),
             wslconfig_managed: true,
             wslconfig_snapshot: WslConfigSnapshot {
                 existed: true,
@@ -395,7 +461,11 @@ mod tests {
         let merged = original.merge_for_upgrade(&second_run);
         assert_eq!(merged.port, 3129);
         assert_eq!(merged.path_added_dir, original.path_added_dir);
-        assert_eq!(merged.orig_http_proxy, None);
+        assert_eq!(
+            merged.orig_http_proxy.as_deref(),
+            Some("http://%CORP_PROXY%:8080")
+        );
+        assert_eq!(merged.orig_http_proxy_kind, Some(EnvValueKind::ExpandSz));
         assert_eq!(merged.orig_no_proxy.as_deref(), Some(".corp.local"));
         assert_eq!(
             merged.wslconfig_snapshot.orig_networking_mode.as_deref(),
@@ -412,5 +482,11 @@ mod tests {
         assert!(InstallManifest::parse("schema=99\ninstalled_exe=C:\\a.exe\nport=3128\n").is_err());
         assert!(InstallManifest::parse("not_a_kv_line\n").is_err());
         assert!(InstallManifest::parse("schema=1\ninstalled_exe=C:\\a.exe\nport=0\n").is_err());
+        assert!(
+            InstallManifest::parse(
+                "schema=1\ninstalled_exe=C:\\a.exe\nport=3128\norig_http_proxy_kind=binary\n"
+            )
+            .is_err()
+        );
     }
 }

@@ -73,6 +73,7 @@ fn main() -> ExitCode {
         }
     };
 
+    let cli_port_override = parsed.overrides.listen_port;
     let resolved = match resolve_policy(hklm, parsed.overrides) {
         Ok(r) => r,
         Err(err) => {
@@ -186,6 +187,7 @@ fn main() -> ExitCode {
             let mut stdout = io::stdout().lock();
             return match run_status(
                 &resolved,
+                cli_port_override,
                 &ctx,
                 &env_store,
                 &scheduler,
