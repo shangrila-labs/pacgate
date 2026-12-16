@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.1](https://github.com/shangrila-labs/pacgate/compare/pacgate-v0.1.0...pacgate-v0.1.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **router:** forward client User-Agent header on upstream CONNECT requests ([a012d66](https://github.com/shangrila-labs/pacgate/commit/a012d66b39c07d53659f0a4e3766fce2b5904380))
+* **router:** forward client User-Agent header on upstream CONNECT requests ([46a068b](https://github.com/shangrila-labs/pacgate/commit/46a068b95a7abe80c556156ccafa11001b9e2c1e))
+
 ## 0.1.0 (2026-12-16)
 
 
