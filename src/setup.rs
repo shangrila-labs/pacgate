@@ -872,7 +872,10 @@ where
                     }
                 }
 
+                let mut wsl_rollback_ok = true;
+                let mut wsl_port_restore_failed = false;
                 let mut unreverted_new_distros: Vec<String> = Vec::new();
+                let mut failed_restore_distros: Vec<String> = Vec::new();
                 let prev_wsl_port = existing_manifest
                     .as_ref()
                     .and_then(|p| p.wsl_configured_port.or(Some(p.port)));
@@ -883,17 +886,27 @@ where
                             .any(|d| d.eq_ignore_ascii_case(distro))
                     });
                     if !was_configured {
-                        if wsl.remove_distro_proxy(distro).is_err()
-                            && !unreverted_new_distros
+                        if wsl.remove_distro_proxy(distro).is_err() {
+                            wsl_rollback_ok = false;
+                            if !unreverted_new_distros
                                 .iter()
                                 .any(|d| d.eq_ignore_ascii_case(distro))
-                        {
-                            unreverted_new_distros.push(distro.clone());
+                            {
+                                unreverted_new_distros.push(distro.clone());
+                            }
                         }
                     } else if let Some(old_port) = prev_wsl_port
                         && old_port != port
+                        && wsl.apply_distro_proxy(distro, old_port).is_err()
                     {
-                        let _ = wsl.apply_distro_proxy(distro, old_port);
+                        wsl_rollback_ok = false;
+                        wsl_port_restore_failed = true;
+                        if !failed_restore_distros
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(distro))
+                        {
+                            failed_restore_distros.push(distro.clone());
+                        }
                     }
                 }
                 if let Some(ref failed_distro) = failed_wsl_distro {
@@ -903,33 +916,64 @@ where
                             .any(|d| d.eq_ignore_ascii_case(failed_distro))
                     });
                     if !was_configured {
-                        if wsl.remove_distro_proxy(failed_distro).is_err()
-                            && !unreverted_new_distros
+                        if wsl.remove_distro_proxy(failed_distro).is_err() {
+                            wsl_rollback_ok = false;
+                            if !unreverted_new_distros
                                 .iter()
                                 .any(|d| d.eq_ignore_ascii_case(failed_distro))
-                        {
-                            unreverted_new_distros.push(failed_distro.clone());
+                            {
+                                unreverted_new_distros.push(failed_distro.clone());
+                            }
                         }
                     } else if let Some(old_port) = prev_wsl_port
                         && old_port != port
                     {
-                        let _ = wsl.apply_distro_proxy(failed_distro, old_port);
+                        if wsl.apply_distro_proxy(failed_distro, old_port).is_err() {
+                            wsl_rollback_ok = false;
+                            wsl_port_restore_failed = true;
+                            if !failed_restore_distros
+                                .iter()
+                                .any(|d| d.eq_ignore_ascii_case(failed_distro))
+                            {
+                                failed_restore_distros.push(failed_distro.clone());
+                            }
+                        }
+                    } else {
+                        // A same-port `apply_distro_proxy` failed mid-write; mark WSL sync
+                        // pending so status warns and the next `pacgate install` reconciles it.
+                        wsl_rollback_ok = false;
+                        wsl_port_restore_failed = true;
+                        if !failed_restore_distros
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(failed_distro))
+                        {
+                            failed_restore_distros.push(failed_distro.clone());
+                        }
                     }
                 }
 
                 if let Some(ref prev) = existing_manifest {
                     let mut restored_manifest = prev.clone();
-                    for distro in unreverted_new_distros {
+                    let had_unreverted_new = !unreverted_new_distros.is_empty();
+                    for distro in &unreverted_new_distros {
                         if !restored_manifest
                             .configured_wsl_distros
                             .iter()
-                            .any(|d| d.eq_ignore_ascii_case(&distro))
+                            .any(|d| d.eq_ignore_ascii_case(distro))
                         {
-                            restored_manifest.configured_wsl_distros.push(distro);
+                            restored_manifest
+                                .configured_wsl_distros
+                                .push(distro.clone());
                         }
                     }
+                    if wsl_port_restore_failed || had_unreverted_new {
+                        // Explicitly clear `wsl_configured_port` so `pacgate status` reports
+                        // pending WSL port reconciliation and the next `pacgate install` (even on
+                        // the restored port) re-converges every managed distro.
+                        restored_manifest.wsl_configured_port = None;
+                    }
                     // Restore install-state.ini whenever task, PATH, env, and .wslconfig rolled
-                    // back cleanly (keeping any unreverted new WSL distro tracked for uninstall).
+                    // back cleanly (retaining any pending WSL migration state in the manifest).
                     if host_rollback_ok {
                         let _ = persist_manifest(&ctx.manifest_path(), &restored_manifest);
                     }
@@ -964,17 +1008,32 @@ where
                             orig_no_proxy_kind: None,
                             wslconfig_managed: false,
                             wslconfig_snapshot: WslConfigSnapshot::default(),
-                            configured_wsl_distros: unreverted_new_distros,
-                            wsl_configured_port: Some(port),
+                            configured_wsl_distros: unreverted_new_distros.clone(),
+                            wsl_configured_port: None,
                         };
                         let _ = persist_manifest(&ctx.manifest_path(), &residual_manifest);
                     }
                 }
 
+                let rollback_complete = host_rollback_ok && wsl_rollback_ok;
                 let _ = writeln!(
                     out,
-                    "[ROLLBACK] Install failed ({err}); restored prior host state (complete={host_rollback_ok})."
+                    "[ROLLBACK] Install failed ({err}); restored prior host state (complete={rollback_complete}, host_ok={host_rollback_ok}, wsl_ok={wsl_rollback_ok})."
                 );
+                if !failed_restore_distros.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "[WARN] WSL2 distro(s) [{}] could not be restored to the prior port; retained pending WSL recovery state in manifest (run 'pacgate install' once WSL is reachable).",
+                        failed_restore_distros.join(", ")
+                    );
+                }
+                if !unreverted_new_distros.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "[WARN] Newly touched WSL2 distro(s) [{}] could not be cleaned during rollback; retained in manifest for 'pacgate uninstall' or retry.",
+                        unreverted_new_distros.join(", ")
+                    );
+                }
             }
             return Err(err);
         }
@@ -1677,6 +1736,20 @@ where
         let _ = writeln!(
             out,
             "  [INFO] WSL2: not installed or no distributions found"
+        );
+    }
+
+    if let Some(ref m) = manifest
+        && !m.configured_wsl_distros.is_empty()
+        && m.wsl_configured_port != Some(port)
+    {
+        healthy = false;
+        let recorded = m
+            .wsl_configured_port
+            .map_or_else(|| "pending".to_owned(), |p| p.to_string());
+        let _ = writeln!(
+            out,
+            "  [WARN] WSL2 distro port sync pending (manifest wsl_configured_port={recorded}, expected={port}); run 'pacgate install' to reconcile"
         );
     }
 
@@ -4852,11 +4925,76 @@ mod tests {
             Some(custom_dir_str.as_str())
         );
         assert!(manifest.pending_path_added_dirs.is_empty());
+        // Because `wsl.fail_apply_for` also failed the rollback restore for `Ubuntu-26.04`,
+        // `wsl_configured_port` MUST remain `None` (pending recovery) rather than falsely
+        // claiming WSL rolled back cleanly.
+        assert_eq!(manifest.wsl_configured_port, None);
+        let out_text = String::from_utf8_lossy(&out);
+        assert!(out_text.contains("complete=false, host_ok=true, wsl_ok=false"));
+        assert!(out_text.contains("could not be restored to the prior port"));
         assert_eq!(sched.query_task(&task_name).expect("q"), TaskState::Running);
         let restored_xml = sched.last_xml.lock().expect("xml").clone().expect("xml");
         assert!(restored_xml.contains(win_custom_exe));
         assert!(!restored_xml.contains(win_msi_exe));
         assert!(!restored_xml.contains("--port 8118"));
+
+        // `pacgate status` must surface the pending WSL port sync as unhealthy until reconciled.
+        let mut status_out = Vec::new();
+        let status_code = run_status(
+            &resolved_3128,
+            None,
+            &ctx_cli,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &mut status_out,
+        )
+        .expect("status");
+        assert_eq!(status_code, ExitCode::FAILURE);
+        assert!(String::from_utf8_lossy(&status_out).contains("WSL2 distro port sync pending"));
+
+        // Once WSL recovers, re-running `pacgate install` on the original port reconciles the
+        // managed distro and restores `wsl_configured_port = Some(3128)`.
+        *wsl.fail_apply_for.lock().expect("lock") = None;
+        assert_eq!(
+            run_install(
+                &cli_opts,
+                &resolved_3128,
+                "test-os",
+                &ctx_cli,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("reconcile install"),
+            ExitCode::SUCCESS
+        );
+        let reconciled = super::load_manifest_if_exists(&ctx_cli.manifest_path())
+            .expect("read")
+            .expect("manifest");
+        assert_eq!(reconciled.wsl_configured_port, Some(3128));
+        status_out.clear();
+        assert_eq!(
+            run_status(
+                &resolved_3128,
+                None,
+                &ctx_cli,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &mut status_out,
+            )
+            .expect("healthy status"),
+            ExitCode::SUCCESS
+        );
     }
 
     #[test]
@@ -4947,6 +5085,197 @@ mod tests {
             .expect("read")
             .expect("manifest");
         assert_eq!(manifest.port, 3128);
+        assert_eq!(manifest.wsl_configured_port, None);
+    }
+
+    #[test]
+    fn port_upgrade_rollback_tracks_both_clean_and_failed_applied_distro_restore() {
+        struct ScriptedRestoreWsl {
+            inner: MockWsl,
+            fail_restore_ubuntu: AtomicBool,
+        }
+
+        impl WslController for ScriptedRestoreWsl {
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+
+            fn list_distros(&self) -> Result<Vec<WslDistroInfo>, SetupError> {
+                self.inner.list_distros()
+            }
+
+            fn apply_distro_proxy(&self, distro: &str, port: u16) -> Result<(), SetupError> {
+                if self.fail_restore_ubuntu.load(Ordering::SeqCst)
+                    && distro.eq_ignore_ascii_case("Ubuntu-26.04")
+                    && port == 3128
+                {
+                    return Err(SetupError::WslFailure(
+                        "simulated rollback restore failure on Ubuntu-26.04".to_owned(),
+                    ));
+                }
+                self.inner.apply_distro_proxy(distro, port)
+            }
+
+            fn remove_distro_proxy(&self, distro: &str) -> Result<(), SetupError> {
+                self.inner.remove_distro_proxy(distro)
+            }
+
+            fn check_distro_proxy(&self, distro: &str, port: u16) -> Result<bool, SetupError> {
+                self.inner.check_distro_proxy(distro, port)
+            }
+
+            fn shutdown_wsl(&self) -> Result<(), SetupError> {
+                self.inner.shutdown_wsl()
+            }
+        }
+
+        let tmp = TempTestDir::new("msi_applied_wsl_rollback");
+        let mut ctx = make_ctx(&tmp.0);
+        let default_exe = ctx.default_install_dir.join("pacgate.exe");
+        fs::create_dir_all(&ctx.default_install_dir).expect("mkdir");
+        fs::write(&default_exe, b"MZ-V1").expect("write v1");
+        ctx.current_exe = default_exe;
+
+        let env = MockEnv::new(false);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let mut base_wsl = MockWsl::with_ubuntu();
+        base_wsl.distros.push(WslDistroInfo {
+            name: "Debian".to_owned(),
+            is_default: false,
+            version: 2,
+        });
+        let wsl = ScriptedRestoreWsl {
+            inner: base_wsl,
+            fail_restore_ubuntu: AtomicBool::new(false),
+        };
+        let probe = MockProbe(listening);
+        let resolved_3128 = resolve_policy(None, CliOverrides::default()).expect("3128");
+        let resolved_8118 = resolve_policy(
+            None,
+            CliOverrides {
+                listen_port: Some(8118),
+                ..CliOverrides::default()
+            },
+        )
+        .expect("8118");
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+
+        // 1. Install on 3128 configuring only default distro (`Ubuntu-26.04`).
+        let base_opts = InstallCliOptions {
+            in_place: true,
+            rollback_on_failure: true,
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        assert_eq!(
+            run_install(
+                &base_opts,
+                &resolved_3128,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("v1 install"),
+            ExitCode::SUCCESS
+        );
+
+        // 2. Port-changing upgrade targeting `all` where `Ubuntu-26.04` migrates to 8118 and new
+        //    `Debian` fails: clean rollback restores `Ubuntu-26.04` to 3128 and removes `Debian`.
+        *wsl.inner.fail_apply_for.lock().expect("lock") = Some("Debian".to_owned());
+        let all_opts = InstallCliOptions {
+            wsl_distro: WslDistroTarget::All,
+            ..base_opts.clone()
+        };
+        out.clear();
+        assert!(
+            run_install(
+                &all_opts,
+                &resolved_8118,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            wsl.inner
+                .configured_ports
+                .lock()
+                .expect("lock")
+                .get("Ubuntu-26.04")
+                .copied(),
+            Some(3128)
+        );
+        let clean_manifest = super::load_manifest_if_exists(&ctx.manifest_path())
+            .expect("read")
+            .expect("manifest");
+        assert_eq!(clean_manifest.wsl_configured_port, Some(3128));
+        assert_eq!(
+            clean_manifest.configured_wsl_distros,
+            vec!["Ubuntu-26.04".to_owned()]
+        );
+        assert!(String::from_utf8_lossy(&out).contains("complete=true, host_ok=true, wsl_ok=true"));
+
+        // 3. Repeat when restoring `Ubuntu-26.04` back to 3128 ALSO fails: `Ubuntu-26.04` remains
+        //    at 8118 in guest state, so rollback MUST clear `wsl_configured_port` to `None` and
+        //    report `complete=false, host_ok=true, wsl_ok=false`.
+        wsl.fail_restore_ubuntu.store(true, Ordering::SeqCst);
+        out.clear();
+        assert!(
+            run_install(
+                &all_opts,
+                &resolved_8118,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            wsl.inner
+                .configured_ports
+                .lock()
+                .expect("lock")
+                .get("Ubuntu-26.04")
+                .copied(),
+            Some(8118)
+        );
+        let pending_manifest = super::load_manifest_if_exists(&ctx.manifest_path())
+            .expect("read")
+            .expect("manifest");
+        assert_eq!(pending_manifest.port, 3128);
+        assert_eq!(pending_manifest.wsl_configured_port, None);
+        assert!(
+            String::from_utf8_lossy(&out).contains("complete=false, host_ok=true, wsl_ok=false")
+        );
     }
 
     #[test]
