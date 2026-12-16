@@ -272,13 +272,21 @@ where
 
     // Inspect WSL availability and planned changes.
     let wsl_available = !opts.no_wsl && wsl.is_available();
-    if !opts.no_wsl
-        && !wsl_available
-        && let WslDistroTarget::Named(ref wanted) = opts.wsl_distro
-    {
-        return Err(SetupError::WslFailure(format!(
-            "cannot configure --wsl-distro '{wanted}': WSL2 is not available on this host"
-        )));
+    if !opts.no_wsl && !wsl_available {
+        if let WslDistroTarget::Named(ref wanted) = opts.wsl_distro {
+            return Err(SetupError::WslFailure(format!(
+                "cannot configure --wsl-distro '{wanted}': WSL2 is not available on this host"
+            )));
+        }
+        if let Some(ref prev) = existing_manifest
+            && !prev.configured_wsl_distros.is_empty()
+            && (prev.port != port || prev.wsl_configured_port != Some(port))
+        {
+            return Err(SetupError::WslFailure(format!(
+                "cannot migrate managed WSL distro(s) [{}] to port {port} while WSL2 is unavailable (retry once WSL2 is reachable, or pass '--no-wsl' if WSL2 was uninstalled)",
+                prev.configured_wsl_distros.join(", ")
+            )));
+        }
     }
     let ipv6_disabled = if wsl_available {
         env_store.is_host_ipv6_disabled()?
@@ -312,6 +320,7 @@ where
                 }) && !targets.iter().any(|t| t.eq_ignore_ascii_case(&found.name))
                 {
                     let needs_migration = prev.port != port
+                        || prev.wsl_configured_port != Some(port)
                         || !wsl.check_distro_proxy(&found.name, port).unwrap_or(false);
                     if needs_migration {
                         targets.push(found.name.clone());
@@ -449,6 +458,7 @@ where
         wslconfig_managed: false,
         wslconfig_snapshot: WslConfigSnapshot::default(),
         configured_wsl_distros: Vec::new(),
+        wsl_configured_port: None,
     });
     let prev_port = existing_manifest.as_ref().map_or(port, |m| m.port);
 
@@ -693,7 +703,7 @@ where
         }
 
         // Prune distros that were uninstalled externally when migrating on a port change.
-        if prev_port != port {
+        if prev_port != port || working_manifest.wsl_configured_port != Some(port) {
             working_manifest.configured_wsl_distros.retain(|d| {
                 installed_distros
                     .iter()
@@ -723,6 +733,12 @@ where
                 let _ = writeln!(out, "      Configured WSL2 distro '{distro}'.");
             }
         }
+        working_manifest.wsl_configured_port = if working_manifest.configured_wsl_distros.is_empty()
+        {
+            None
+        } else {
+            Some(port)
+        };
     }
 
     // 6. Final manifest checkpoint confirming complete state.
@@ -1091,6 +1107,7 @@ where
         wslconfig_managed: false,
         wslconfig_snapshot: WslConfigSnapshot::default(),
         configured_wsl_distros: remaining_distros,
+        wsl_configured_port: manifest.wsl_configured_port,
     };
 
     if !failed_wsl_distros.is_empty() {
@@ -4114,6 +4131,138 @@ mod tests {
         assert_eq!(
             shared_sched.query_task(&ctx_bob.task_name()).expect("b"),
             TaskState::Running
+        );
+    }
+
+    #[test]
+    fn port_upgrade_rejects_unavailable_wsl_before_stopping_listener() {
+        let tmp = TempTestDir::new("wsl_unavail_upgrade");
+        let ctx = make_ctx(&tmp.0);
+        let env = MockEnv::new(true);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let mut wsl = MockWsl::with_ubuntu();
+        let probe = MockProbe(std::sync::Arc::clone(&listening));
+
+        let resolved_3128 = resolve_policy(None, CliOverrides::default()).expect("3128");
+        let opts = InstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        assert_eq!(
+            run_install(
+                &opts,
+                &resolved_3128,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("initial 3128"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            sched.query_task(&ctx.task_name()).expect("q"),
+            TaskState::Running
+        );
+
+        // Simulate WSL temporarily unavailable during a port change 3128 -> 8118:
+        // must fail BEFORE stopping the running task or updating HTTP_PROXY!
+        wsl.available = false;
+        let resolved_8118 = resolve_policy(
+            None,
+            CliOverrides {
+                listen_port: Some(8118),
+                ..CliOverrides::default()
+            },
+        )
+        .expect("8118");
+        let err = run_install(
+            &opts,
+            &resolved_8118,
+            "test-os",
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &DummyPac,
+            DummyDns,
+            &DummyAuth,
+            &mut stdin,
+            &mut out,
+        )
+        .expect_err("port upgrade while WSL is unavailable must fail");
+        assert!(matches!(err, SetupError::WslFailure(_)));
+        assert_eq!(
+            sched.query_task(&ctx.task_name()).expect("q"),
+            TaskState::Running
+        );
+        assert!(listening.load(Ordering::SeqCst));
+        assert_eq!(
+            env.get("HTTP_PROXY").expect("HTTP_PROXY").value,
+            "http://127.0.0.1:3128"
+        );
+
+        // Same-port upgrade (3128 -> 3128) still succeeds when all distros already match 3128.
+        assert_eq!(
+            run_install(
+                &opts,
+                &resolved_3128,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("same-port upgrade succeeds while distros already match"),
+            ExitCode::SUCCESS
+        );
+
+        // Once WSL is back, port upgrade 3128 -> 8118 migrates Ubuntu-26.04 cleanly.
+        wsl.available = true;
+        assert_eq!(
+            run_install(
+                &opts,
+                &resolved_8118,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("upgrade after WSL returns"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            wsl.configured_ports
+                .lock()
+                .expect("lock")
+                .get("Ubuntu-26.04"),
+            Some(&8118)
         );
     }
 }

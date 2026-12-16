@@ -45,6 +45,9 @@ pub struct InstallManifest {
     pub wslconfig_managed: bool,
     pub wslconfig_snapshot: WslConfigSnapshot,
     pub configured_wsl_distros: Vec<String>,
+    /// Last proxy port successfully applied across all `configured_wsl_distros`.
+    /// Remains at the prior port until every managed WSL distro finishes migrating.
+    pub wsl_configured_port: Option<u16>,
 }
 
 impl InstallManifest {
@@ -52,6 +55,9 @@ impl InstallManifest {
     pub fn serialize(&self) -> Result<String, SetupError> {
         if self.port == 0 {
             return Err(SetupError::InvalidPort(self.port));
+        }
+        if let Some(0) = self.wsl_configured_port {
+            return Err(SetupError::InvalidPort(0));
         }
         if self.managed_proxy_ports.len() > MAX_MANAGED_PROXY_PORTS {
             return Err(SetupError::ManifestCorrupt(format!(
@@ -126,6 +132,9 @@ impl InstallManifest {
             let joined = self.configured_wsl_distros.join(",");
             write_escaped_kv(&mut out, "configured_wsl_distros", &joined)?;
         }
+        if let Some(wsl_port) = self.wsl_configured_port {
+            let _ = writeln!(out, "wsl_configured_port={wsl_port}");
+        }
         Ok(out)
     }
 
@@ -151,6 +160,7 @@ impl InstallManifest {
         let mut orig_wsl_dns_tunneling: Option<String> = None;
         let mut orig_wsl_auto_proxy: Option<String> = None;
         let mut configured_wsl_distros: Vec<String> = Vec::new();
+        let mut wsl_configured_port: Option<u16> = None;
 
         for (line_no, raw_line) in raw.lines().enumerate() {
             let line = raw_line.trim_end_matches('\r').trim();
@@ -244,6 +254,15 @@ impl InstallManifest {
                         }
                     }
                 }
+                "wsl_configured_port" => {
+                    let p = val.parse::<u16>().map_err(|_| {
+                        SetupError::ManifestCorrupt(format!("invalid wsl_configured_port '{val}'"))
+                    })?;
+                    if p == 0 {
+                        return Err(SetupError::InvalidPort(0));
+                    }
+                    wsl_configured_port = Some(p);
+                }
                 _ => {
                     // Forward-compatible: ignore unknown keys from newer patch versions.
                 }
@@ -281,6 +300,7 @@ impl InstallManifest {
                 orig_auto_proxy: orig_wsl_auto_proxy,
             },
             configured_wsl_distros,
+            wsl_configured_port,
         })
     }
 
@@ -359,6 +379,7 @@ impl InstallManifest {
             wslconfig_managed,
             wslconfig_snapshot,
             configured_wsl_distros: distros,
+            wsl_configured_port: next.wsl_configured_port.or(self.wsl_configured_port),
         }
     }
 }
@@ -467,6 +488,7 @@ mod tests {
                 orig_auto_proxy: Some("true".to_owned()),
             },
             configured_wsl_distros: vec!["Ubuntu-26.04".to_owned()],
+            wsl_configured_port: Some(8118),
         };
 
         let text = m.serialize().expect("serialize");
@@ -499,6 +521,7 @@ mod tests {
                 orig_auto_proxy: Some("true".to_owned()),
             },
             configured_wsl_distros: vec!["Ubuntu-26.04".to_owned()],
+            wsl_configured_port: Some(3128),
         };
 
         // Second install observes pacgate's own 3128 settings as "current"; upgrade merge
@@ -526,6 +549,7 @@ mod tests {
                 orig_auto_proxy: Some("false".to_owned()),
             },
             configured_wsl_distros: vec!["ubuntu-26.04".to_owned(), "Debian".to_owned()],
+            wsl_configured_port: Some(3129),
         };
 
         let merged = original.merge_for_upgrade(&second_run);
