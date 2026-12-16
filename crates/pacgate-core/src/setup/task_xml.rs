@@ -29,12 +29,11 @@ pub fn validate_windows_install_dir(dir: &str) -> Result<(), SetupError> {
             "expected absolute local Windows drive path (e.g. C:\\...), got '{trimmed}'"
         )));
     }
-    if trimmed
-        .bytes()
-        .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'"' | b'<' | b'>' | b'|' | b'*' | b'?'))
-    {
+    if trimmed.bytes().any(|b| {
+        b < 0x20 || b == 0x7f || matches!(b, b'"' | b'<' | b'>' | b'|' | b'*' | b'?' | b';')
+    }) {
         return Err(SetupError::InvalidInstallDir(
-            "path contains forbidden control or wildcard characters".to_owned(),
+            "path contains forbidden control, wildcard, or PATH-delimiter characters".to_owned(),
         ));
     }
     // Reject colons after the drive prefix (`C:`) to block NTFS Alternate Data Streams.
@@ -188,6 +187,7 @@ mod tests {
         assert!(validate_windows_install_dir(r"C:\Users\dev\..\evil").is_err());
         assert!(validate_windows_install_dir("C:\\Users\\dev\"calc").is_err());
         assert!(validate_windows_install_dir("C:\\Users\\dev\nnext").is_err());
+        assert!(validate_windows_install_dir(r"C:\Tools\pacgate;stable").is_err());
         assert!(validate_windows_exe_path(r"C:\Users\dev\pacgate.exe:stream").is_err());
         assert!(validate_windows_exe_path(r"C:\Users\dev\Applications\").is_err());
     }

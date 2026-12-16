@@ -233,8 +233,10 @@ rm -f /etc/apt/apt.conf.d/99pacgate /etc/systemd/system.conf.d/99-pacgate.conf
 }
 
 /// Static POSIX `sh` script piped to `wsl.exe -d <distro> -u root -- sh -s -- <port>`
-/// that exits `0` iff `/etc/environment` contains the `pacgate` block pointing at `<port>`
-/// and (when `apt.conf.d` exists) `/etc/apt/apt.conf.d/99pacgate` matches `<port>`.
+/// that exits `0` iff `/etc/environment` has a well-formed `# BEGIN pacgate`..`# END pacgate`
+/// block with active, unshadowed `HTTP_PROXY`/`HTTPS_PROXY`/`http_proxy`/`https_proxy`
+/// assignments pointing at `<port>` and (when `apt.conf.d` exists) `/etc/apt/apt.conf.d/99pacgate`
+/// has active uncommented `Acquire::http::Proxy` and `Acquire::https::Proxy` lines for `<port>`.
 #[must_use]
 pub const fn wsl_check_script() -> &'static str {
     r#"set -eu
@@ -242,13 +244,66 @@ PORT="${1:-}"
 case "$PORT" in
   ''|*[!0-9]*) exit 2 ;;
 esac
+if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  exit 2
+fi
 PROXY="http://127.0.0.1:${PORT}"
 [ -f /etc/environment ] || exit 1
-grep -Fq "HTTP_PROXY=\"${PROXY}\"" /etc/environment || exit 1
-grep -Fq "HTTPS_PROXY=\"${PROXY}\"" /etc/environment || exit 1
+awk -v proxy="$PROXY" '
+  BEGIN {
+    in_blk = 0; blocks = 0;
+    eff_HTTP = ""; eff_HTTPS = ""; eff_http = ""; eff_https = "";
+    blk_HTTP = 0; blk_HTTPS = 0; blk_http = 0; blk_https = 0;
+  }
+  { sub(/\r$/, "") }
+  /^[[:space:]]*# BEGIN pacgate/ {
+    if (in_blk) { exit 1 }
+    in_blk = 1
+    blocks++
+    next
+  }
+  /^[[:space:]]*# END pacgate[[:space:]]*$/ {
+    if (!in_blk) { exit 1 }
+    in_blk = 0
+    next
+  }
+  /^[[:space:]]*(#|$)/ { next }
+  {
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    sub(/[[:space:]]+$/, "", line)
+    eq = index(line, "=")
+    if (eq == 0) { next }
+    k = substr(line, 1, eq - 1)
+    v = substr(line, eq + 1)
+    if (k == "HTTP_PROXY")  { eff_HTTP = v;  if (in_blk && v == "\"" proxy "\"") blk_HTTP = 1 }
+    if (k == "HTTPS_PROXY") { eff_HTTPS = v; if (in_blk && v == "\"" proxy "\"") blk_HTTPS = 1 }
+    if (k == "http_proxy")  { eff_http = v;  if (in_blk && v == "\"" proxy "\"") blk_http = 1 }
+    if (k == "https_proxy") { eff_https = v; if (in_blk && v == "\"" proxy "\"") blk_https = 1 }
+  }
+  END {
+    want = "\"" proxy "\""
+    if (in_blk || blocks != 1) { exit 1 }
+    if (!blk_HTTP || !blk_HTTPS || !blk_http || !blk_https) { exit 1 }
+    if (eff_HTTP != want || eff_HTTPS != want || eff_http != want || eff_https != want) { exit 1 }
+  }
+' /etc/environment || exit 1
+
 if [ -d /etc/apt/apt.conf.d ]; then
   [ -f /etc/apt/apt.conf.d/99pacgate ] || exit 1
-  grep -Fq "${PROXY}" /etc/apt/apt.conf.d/99pacgate || exit 1
+  awk -v proxy="$PROXY" '
+    BEGIN { got_http = 0; got_https = 0 }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*(#|\/\/|$)/ { next }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line == "Acquire::http::Proxy \"" proxy "\";")  { got_http = 1 }
+      if (line == "Acquire::https::Proxy \"" proxy "\";") { got_https = 1 }
+    }
+    END { if (!got_http || !got_https) { exit 1 } }
+  ' /etc/apt/apt.conf.d/99pacgate || exit 1
 fi
 "#
 }
@@ -611,7 +666,7 @@ mod tests {
 
         assert!(wsl_apply_script().contains("# BEGIN pacgate"));
         assert!(wsl_remove_script().contains("rm -f /etc/apt/apt.conf.d/99pacgate"));
-        assert!(wsl_check_script().contains("HTTP_PROXY="));
+        assert!(wsl_check_script().contains("\"HTTP_PROXY\""));
 
         #[cfg(unix)]
         {
@@ -632,6 +687,73 @@ mod tests {
                 let status = child.wait().expect("wait sh -n");
                 assert!(status.success(), "POSIX sh -n failed for WSL script");
             }
+
+            // Execute the real wsl_check_script logic against isolated temporary fixtures.
+            let tmp_root =
+                std::env::temp_dir().join(format!("pacgate-wsl-check-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_root);
+            let etc_dir = tmp_root.join("etc");
+            let apt_dir = etc_dir.join("apt").join("apt.conf.d");
+            std::fs::create_dir_all(&apt_dir).expect("mkdir apt");
+            let script = wsl_check_script().replace("/etc", &etc_dir.to_string_lossy());
+
+            let run_check = |port: &str| -> bool {
+                let mut child = Command::new("sh")
+                    .args(["-s", "--", port])
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .expect("spawn sh");
+                child
+                    .stdin
+                    .as_mut()
+                    .expect("stdin")
+                    .write_all(script.as_bytes())
+                    .expect("write");
+                child.wait().expect("wait").success()
+            };
+
+            // 1. Commented-out localhost lines + active wrong proxy must FAIL.
+            std::fs::write(
+                etc_dir.join("environment"),
+                "# HTTP_PROXY=\"http://127.0.0.1:3128\"\n# HTTPS_PROXY=\"http://127.0.0.1:3128\"\nHTTP_PROXY=\"http://other:8080\"\nHTTPS_PROXY=\"http://other:8080\"\n",
+            )
+            .expect("write commented env");
+            std::fs::write(
+                apt_dir.join("99pacgate"),
+                "# Acquire::http::Proxy \"http://127.0.0.1:3128\";\n",
+            )
+            .expect("write commented apt");
+            assert!(
+                !run_check("3128"),
+                "commented proxies must fail health check"
+            );
+
+            // 2. Valid managed /etc/environment but commented-out APT config must FAIL.
+            let valid_env = apply_etc_environment("PATH=\"/usr/bin\"\n", 3128).expect("env");
+            std::fs::write(etc_dir.join("environment"), &valid_env).expect("write valid env");
+            assert!(
+                !run_check("3128"),
+                "commented APT proxy must fail health check"
+            );
+
+            // 3. Valid managed block + active APT lines must PASS.
+            let valid_apt = render_apt_proxy_conf(3128).expect("apt");
+            std::fs::write(apt_dir.join("99pacgate"), &valid_apt).expect("write valid apt");
+            assert!(
+                run_check("3128"),
+                "valid managed block and apt config must pass"
+            );
+            assert!(!run_check("8118"), "wrong port must fail health check");
+
+            // 4. Valid managed block shadowed by a later active override must FAIL.
+            std::fs::write(
+                etc_dir.join("environment"),
+                format!("{valid_env}HTTP_PROXY=\"http://override:8080\"\n"),
+            )
+            .expect("write shadowed env");
+            assert!(!run_check("3128"), "shadowed proxy assignment must fail");
+
+            let _ = std::fs::remove_dir_all(&tmp_root);
         }
     }
 }
