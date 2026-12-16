@@ -7,6 +7,7 @@
 mod cli;
 mod diagnose;
 mod logfile;
+mod setup;
 
 use std::io;
 use std::process::ExitCode;
@@ -20,13 +21,17 @@ use pacgate_core::server::ProxyServer;
 use pacgate_core::traits::PolicyStore;
 use pacgate_win32::{
     PLATFORM_NAME, WinDnsCnameResolver, WinHklmPolicyStore, WinHttpPacResolver,
-    WinSspiKerberosAuth, install_ctrl_handler,
+    WinSspiKerberosAuth, WinUserEnvStore, install_ctrl_handler,
 };
 
 use crate::cli::{RunMode, parse_args, usage_text};
 use crate::logfile::{
     CompositeSink, DEFAULT_MAX_BACKUPS, DEFAULT_MAX_LOG_BYTES, RotatingFileSink,
     default_log_file_path,
+};
+use crate::setup::{
+    SetupContext, TcpLoopbackProbe, WinTaskScheduler, WinWslController, run_install, run_status,
+    run_uninstall,
 };
 
 fn main() -> ExitCode {
@@ -52,7 +57,12 @@ fn main() -> ExitCode {
             );
             return ExitCode::SUCCESS;
         }
-        RunMode::CheckUrl(_) | RunMode::Diagnose(_) | RunMode::Serve => {}
+        RunMode::CheckUrl(_)
+        | RunMode::Diagnose(_)
+        | RunMode::Install(_)
+        | RunMode::Uninstall(_)
+        | RunMode::Status
+        | RunMode::Serve => {}
     }
 
     let hklm = match WinHklmPolicyStore::new().load_hklm_policy() {
@@ -91,6 +101,104 @@ fn main() -> ExitCode {
                 &auth,
                 &mut stdout,
             );
+        }
+        RunMode::Install(ref opts) => {
+            let ctx = match SetupContext::from_host_env() {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let env_store = WinUserEnvStore::new();
+            let scheduler = WinTaskScheduler::new(ctx.state_dir.clone());
+            let wsl = WinWslController::new();
+            let probe = TcpLoopbackProbe;
+            let auth = WinSspiKerberosAuth::new();
+            let mut stdin = io::stdin().lock();
+            let mut stdout = io::stdout().lock();
+            return match run_install(
+                opts,
+                &resolved,
+                PLATFORM_NAME,
+                &ctx,
+                &env_store,
+                &scheduler,
+                &wsl,
+                &probe,
+                &pac,
+                dns,
+                &auth,
+                &mut stdin,
+                &mut stdout,
+            ) {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        RunMode::Uninstall(ref opts) => {
+            let ctx = match SetupContext::from_host_env() {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let env_store = WinUserEnvStore::new();
+            let scheduler = WinTaskScheduler::new(ctx.state_dir.clone());
+            let wsl = WinWslController::new();
+            let probe = TcpLoopbackProbe;
+            let mut stdin = io::stdin().lock();
+            let mut stdout = io::stdout().lock();
+            return match run_uninstall(
+                opts,
+                &resolved,
+                &ctx,
+                &env_store,
+                &scheduler,
+                &wsl,
+                &probe,
+                &mut stdin,
+                &mut stdout,
+            ) {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        RunMode::Status => {
+            let ctx = match SetupContext::from_host_env() {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let env_store = WinUserEnvStore::new();
+            let scheduler = WinTaskScheduler::new(ctx.state_dir.clone());
+            let wsl = WinWslController::new();
+            let probe = TcpLoopbackProbe;
+            let mut stdout = io::stdout().lock();
+            return match run_status(
+                &resolved,
+                &ctx,
+                &env_store,
+                &scheduler,
+                &wsl,
+                &probe,
+                &mut stdout,
+            ) {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
         }
         RunMode::Serve => {}
         RunMode::Help | RunMode::Version => return ExitCode::SUCCESS,
