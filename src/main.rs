@@ -57,10 +57,50 @@ fn main() -> ExitCode {
             );
             return ExitCode::SUCCESS;
         }
+        RunMode::Uninstall(ref opts) => {
+            // Dispatch uninstall independently of HKLM runtime policy validation so a broken or
+            // invalid GPO policy (e.g. MaxConnections=0) never traps users with stale proxy vars.
+            let ctx = match SetupContext::from_host_env() {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let fallback_port = WinHklmPolicyStore::new()
+                .load_hklm_policy()
+                .ok()
+                .flatten()
+                .and_then(|p| p.listen_port)
+                .filter(|&p| p > 0)
+                .unwrap_or(pacgate_core::policy::DEFAULT_LISTEN_PORT);
+            let env_store = WinUserEnvStore::new();
+            let scheduler = WinTaskScheduler::new(ctx.state_dir.clone());
+            let wsl = WinWslController::new();
+            let probe = TcpLoopbackProbe;
+            let mut stdin = io::stdin().lock();
+            let mut stdout = io::stdout().lock();
+            return match run_uninstall(
+                opts,
+                fallback_port,
+                &ctx,
+                &env_store,
+                &scheduler,
+                &wsl,
+                &probe,
+                &mut stdin,
+                &mut stdout,
+            ) {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         RunMode::CheckUrl(_)
         | RunMode::Diagnose(_)
         | RunMode::Install(_)
-        | RunMode::Uninstall(_)
         | RunMode::Status
         | RunMode::Serve => {}
     }
@@ -140,38 +180,6 @@ fn main() -> ExitCode {
                 }
             };
         }
-        RunMode::Uninstall(ref opts) => {
-            let ctx = match SetupContext::from_host_env() {
-                Ok(c) => c,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let env_store = WinUserEnvStore::new();
-            let scheduler = WinTaskScheduler::new(ctx.state_dir.clone());
-            let wsl = WinWslController::new();
-            let probe = TcpLoopbackProbe;
-            let mut stdin = io::stdin().lock();
-            let mut stdout = io::stdout().lock();
-            return match run_uninstall(
-                opts,
-                &resolved,
-                &ctx,
-                &env_store,
-                &scheduler,
-                &wsl,
-                &probe,
-                &mut stdin,
-                &mut stdout,
-            ) {
-                Ok(code) => code,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
         RunMode::Status => {
             let ctx = match SetupContext::from_host_env() {
                 Ok(c) => c,
@@ -203,7 +211,7 @@ fn main() -> ExitCode {
             };
         }
         RunMode::Serve => {}
-        RunMode::Help | RunMode::Version => return ExitCode::SUCCESS,
+        RunMode::Help | RunMode::Version | RunMode::Uninstall(_) => return ExitCode::SUCCESS,
     }
 
     let log_path = if parsed.disable_log_file {

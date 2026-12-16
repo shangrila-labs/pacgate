@@ -792,10 +792,13 @@ where
 }
 
 /// Executes `pacgate uninstall` (reversibly restoring pre-pacgate state from `install-state.ini`).
+///
+/// Independent of runtime `HKLM\SOFTWARE\Policies\pacgate` validation so invalid runtime policy
+/// never prevents reverting user proxy variables or stopping the scheduled task.
 #[allow(clippy::too_many_arguments)]
 pub fn run_uninstall<E, T, Wsl, P, In, Out>(
     opts: &UninstallCliOptions,
-    resolved: &ResolvedPolicy,
+    fallback_port: u16,
     ctx: &SetupContext,
     env_store: &E,
     scheduler: &T,
@@ -814,9 +817,7 @@ where
 {
     let task_name = ctx.task_name();
     let existing_manifest = load_manifest_if_exists(&ctx.manifest_path())?;
-    let port = existing_manifest
-        .as_ref()
-        .map_or(resolved.config.port, |m| m.port);
+    let port = existing_manifest.as_ref().map_or(fallback_port, |m| m.port);
 
     if opts.stop_only {
         if opts.dry_run {
@@ -2853,7 +2854,7 @@ mod tests {
         out.clear();
         let u_rc = run_uninstall(
             &uninst_opts,
-            &resolved_v2,
+            3128,
             &ctx,
             &env,
             &sched,
@@ -2941,7 +2942,15 @@ mod tests {
             ..UninstallCliOptions::default()
         };
         let rc = run_uninstall(
-            &stop_opts, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+            &stop_opts,
+            resolved.config.port,
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &mut stdin,
+            &mut out,
         )
         .expect("stop-only");
         assert_eq!(rc, ExitCode::SUCCESS);
@@ -3157,7 +3166,15 @@ mod tests {
             ..UninstallCliOptions::default()
         };
         let u_rc = run_uninstall(
-            &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+            &uninst,
+            resolved.config.port,
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &mut stdin,
+            &mut out,
         )
         .expect("uninstall after retry");
         assert_eq!(u_rc, ExitCode::SUCCESS);
@@ -3556,15 +3573,7 @@ mod tests {
         };
         assert_eq!(
             run_uninstall(
-                &uninst,
-                &resolved_9000,
-                &ctx,
-                &env,
-                &sched,
-                &wsl,
-                &probe,
-                &mut stdin,
-                &mut out,
+                &uninst, 3128, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
             )
             .expect("uninstall interrupted upgrade"),
             ExitCode::SUCCESS
@@ -3633,7 +3642,15 @@ mod tests {
             ..UninstallCliOptions::default()
         };
         let err = run_uninstall(
-            &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+            &uninst,
+            resolved.config.port,
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &mut stdin,
+            &mut out,
         )
         .expect_err("failed WSL cleanup must return error and preserve manifest");
         assert!(matches!(err, SetupError::WslFailure(_)));
@@ -3656,7 +3673,15 @@ mod tests {
         *wsl.fail_remove_for.lock().expect("lock") = None;
         assert_eq!(
             run_uninstall(
-                &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+                &uninst,
+                resolved.config.port,
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &mut stdin,
+                &mut out,
             )
             .expect("retry uninstall"),
             ExitCode::SUCCESS
@@ -3708,7 +3733,15 @@ mod tests {
             ..UninstallCliOptions::default()
         };
         let err = run_uninstall(
-            &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+            &uninst,
+            resolved.config.port,
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &mut stdin,
+            &mut out,
         )
         .expect_err("unavailable WSL with managed distros must preserve manifest");
         assert!(matches!(err, SetupError::WslFailure(_)));
@@ -3720,7 +3753,15 @@ mod tests {
         wsl.available = true;
         assert_eq!(
             run_uninstall(
-                &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+                &uninst,
+                resolved.config.port,
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &mut stdin,
+                &mut out,
             )
             .expect("retry uninstall after WSL returns"),
             ExitCode::SUCCESS
@@ -3811,7 +3852,15 @@ mod tests {
         };
         assert_eq!(
             run_uninstall(
-                &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+                &uninst,
+                resolved.config.port,
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &mut stdin,
+                &mut out,
             )
             .expect("clean uninstall"),
             ExitCode::SUCCESS
@@ -3887,7 +3936,15 @@ mod tests {
         };
         assert_eq!(
             run_uninstall(
-                &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+                &uninst,
+                resolved.config.port,
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &mut stdin,
+                &mut out,
             )
             .expect("uninstall after failed path migration"),
             ExitCode::SUCCESS
@@ -4112,7 +4169,7 @@ mod tests {
         assert_eq!(
             run_uninstall(
                 &uninst,
-                &resolved_alice,
+                resolved_alice.config.port,
                 &ctx_alice,
                 &env_alice,
                 &shared_sched,
