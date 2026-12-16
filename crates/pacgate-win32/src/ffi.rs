@@ -74,6 +74,18 @@ pub fn bytes_to_u16_le(bytes: &[u8]) -> Result<Vec<u16>, &'static str> {
     Ok(units)
 }
 
+/// Converts a UTF-16 slice (typically NUL-terminated) into little-endian bytes for
+/// `RegSetValueExW` (`REG_SZ` / `REG_EXPAND_SZ`).
+#[cfg(any(windows, test))]
+#[must_use]
+pub fn u16_to_le_bytes(units: &[u16]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(units.len().saturating_mul(2));
+    for &unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
 /// Safely reads a NUL-terminated UTF-16 string pointer returned by a Win32 API up to `max_units`.
 ///
 /// Returns `None` if `ptr` is null (`ANSSI-PA-074 R40`) or points to an empty string.
@@ -126,13 +138,31 @@ pub mod win {
     /// Typed opaque Windows Registry handle.
     pub type HKey = *mut OpaqueHKey;
 
+    /// Opaque handle backing Win32 window handle `HWND` (`ANSSI-PA-074 R44`).
+    #[repr(C)]
+    pub struct OpaqueHWnd {
+        _private: [u8; 0],
+    }
+
+    /// Typed opaque Windows window handle (never raw `*mut c_void`).
+    pub type HWnd = *mut OpaqueHWnd;
+
+    /// Predefined `HKEY_CURRENT_USER` pseudo-handle (`((HKEY)(ULONG_PTR)((LONG)0x80000001))`).
+    /// Must be sign-extended to `0xFFFF_FFFF_8000_0001` on 64-bit Windows (`winreg.h`).
+    const HKEY_CURRENT_USER_BITS: usize = (0x8000_0001_u32 as i32 as isize) as usize;
+    pub const HKEY_CURRENT_USER: HKey = HKEY_CURRENT_USER_BITS as HKey;
+
     /// Predefined `HKEY_LOCAL_MACHINE` pseudo-handle (`((HKEY)(ULONG_PTR)((LONG)0x80000002))`).
     /// Must be sign-extended to `0xFFFF_FFFF_8000_0002` on 64-bit Windows (`winreg.h`).
     const HKEY_LOCAL_MACHINE_BITS: usize = (0x8000_0002_u32 as i32 as isize) as usize;
     pub const HKEY_LOCAL_MACHINE: HKey = HKEY_LOCAL_MACHINE_BITS as HKey;
 
+    /// Predefined `HWND_BROADCAST` pseudo-handle (`(HWND)0xffff`).
+    pub const HWND_BROADCAST: HWnd = 0xFFFF_usize as HWnd;
+
     #[cfg(target_arch = "x86_64")]
     const _: () = {
+        assert!(HKEY_CURRENT_USER_BITS == 0xFFFF_FFFF_8000_0001);
         assert!(HKEY_LOCAL_MACHINE_BITS == 0xFFFF_FFFF_8000_0002);
     };
 
@@ -193,15 +223,24 @@ pub mod win {
     pub const SEC_E_LOGON_DENIED: i32 = 0x8009_030C_u32 as i32;
     pub const SEC_E_NO_CREDENTIALS: i32 = 0x8009_030E_u32 as i32;
 
-    // --- Registry constants ---
+    // --- Registry, Shell Broadcast & File Move constants ---
+    pub const KEY_SET_VALUE: u32 = 0x0002;
     pub const KEY_READ: u32 = 0x0002_0019;
     pub const KEY_WOW64_64KEY: u32 = 0x0100;
+    pub const REG_OPTION_NON_VOLATILE: u32 = 0;
     pub const ERROR_SUCCESS: u32 = 0;
     pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+    pub const ERROR_ACCESS_DENIED: u32 = 5;
     pub const ERROR_MORE_DATA: u32 = 234;
+    pub const ERROR_TIMEOUT: u32 = 1_460;
     pub const REG_SZ: u32 = 1;
+    pub const REG_EXPAND_SZ: u32 = 2;
     pub const REG_DWORD: u32 = 4;
     pub const REG_MULTI_SZ: u32 = 7;
+
+    pub const WM_SETTINGCHANGE: u32 = 0x001A;
+    pub const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    pub const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x0000_0004;
 
     // --- Console control events ---
     pub const CTRL_C_EVENT: u32 = 0;
@@ -409,6 +448,11 @@ pub mod win {
     unsafe extern "system" {
         pub fn GetLastError() -> u32;
         pub fn GlobalFree(hmem: *mut u16) -> *mut u16;
+        pub fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
         pub fn SetConsoleCtrlHandler(
             handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
             add: i32,
@@ -510,6 +554,17 @@ pub mod win {
             sam_desired: u32,
             phk_result: *mut HKey,
         ) -> u32;
+        pub fn RegCreateKeyExW(
+            hkey: HKey,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const u8,
+            phk_result: *mut HKey,
+            lpdw_disposition: *mut u32,
+        ) -> u32;
         pub fn RegQueryValueExW(
             hkey: HKey,
             lp_value_name: *const u16,
@@ -518,13 +573,37 @@ pub mod win {
             lp_data: *mut u8,
             lpcb_data: *mut u32,
         ) -> u32;
+        pub fn RegSetValueExW(
+            hkey: HKey,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> u32;
+        pub fn RegDeleteValueW(hkey: HKey, lp_value_name: *const u16) -> u32;
         pub fn RegCloseKey(hkey: HKey) -> u32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn SendMessageTimeoutW(
+            h_wnd: HWnd,
+            msg: u32,
+            w_param: usize,
+            l_param: isize,
+            fu_flags: u32,
+            u_timeout: u32,
+            lpdw_result: *mut usize,
+        ) -> isize;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{bytes_to_u16_le, decode_reg_multi_sz, decode_reg_sz, to_wide_nul};
+    use super::{
+        bytes_to_u16_le, decode_reg_multi_sz, decode_reg_sz, to_wide_nul, u16_to_le_bytes,
+    };
 
     #[test]
     fn to_wide_nul_encodes_and_rejects_interior_nul() {
@@ -552,5 +631,7 @@ mod tests {
         assert!(bytes_to_u16_le(&[0x41]).is_err());
         let units = bytes_to_u16_le(&[0x41, 0x00, 0x42, 0x00, 0x00, 0x00]).expect("le");
         assert_eq!(decode_reg_sz(&units), "AB");
+        let roundtrip = u16_to_le_bytes(&units);
+        assert_eq!(roundtrip, vec![0x41, 0x00, 0x42, 0x00, 0x00, 0x00]);
     }
 }

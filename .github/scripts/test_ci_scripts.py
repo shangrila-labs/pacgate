@@ -154,9 +154,13 @@ class SbomTests(unittest.TestCase):
 
 class WindowsImportsTests(unittest.TestCase):
     def test_accepts_static_crt_os_dlls(self) -> None:
-        pe = build_minimal_pe32plus(["KERNEL32.dll", "WS2_32.dll", "WINHTTP.dll", "SECUR32.dll"])
+        pe = build_minimal_pe32plus(
+            ["KERNEL32.dll", "WS2_32.dll", "WINHTTP.dll", "SECUR32.dll", "USER32.dll"]
+        )
         dlls = check_windows_imports.parse_pe32plus_imports(pe)
-        self.assertEqual(dlls, ["KERNEL32.dll", "SECUR32.dll", "WINHTTP.dll", "WS2_32.dll"])
+        self.assertEqual(
+            dlls, ["KERNEL32.dll", "SECUR32.dll", "USER32.dll", "WINHTTP.dll", "WS2_32.dll"]
+        )
         self.assertEqual(check_windows_imports.validate_dlls(dlls), [])
 
     def test_rejects_dynamic_vcruntime_and_unknown_dlls(self) -> None:

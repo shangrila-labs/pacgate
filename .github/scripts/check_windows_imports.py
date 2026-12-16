@@ -27,6 +27,7 @@ ALLOWED_EXACT = frozenset(
         "kernel32.dll",
         "ntdll.dll",
         "secur32.dll",
+        "user32.dll",  # SendMessageTimeoutW (WM_SETTINGCHANGE broadcast for HKCU\Environment)
         "userenv.dll",
         "winhttp.dll",
         "ws2_32.dll",
