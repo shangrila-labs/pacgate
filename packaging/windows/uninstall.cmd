@@ -74,7 +74,7 @@ if defined SHA_64 if not defined SHA_65 (
         goto :hash_checked
     )
 )
-echo [ERROR] SHA-256 verification failed for pacgate.exe!
+echo [ERROR] SHA-256 verification failed for pacgate.exe.
 echo         Expected: !EXP!
 echo         Actual:   !ACT!
 endlocal

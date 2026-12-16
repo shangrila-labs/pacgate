@@ -26,6 +26,24 @@
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPNOREPAIR" Value="1" />
 
+    <!-- Detect a pre-existing CLI/ZIP install manifest so a first-time MSI install stops any
+         running CLI-managed task and never runs fresh-install rollback against an existing
+         installation's manifest, task, or environment settings. -->
+    <Property Id="EXISTING_CLI_MANIFEST">
+      <DirectorySearch Id="PacgateStateDirSearch" Path="[LocalAppDataFolder]pacgate">
+        <FileSearch Id="PacgateManifestSearch" Name="install-state.ini" />
+      </DirectorySearch>
+    </Property>
+
+    <!-- Detect whether pacgate.exe is still present on disk before MSI removal; if the user
+         already ran `pacgate uninstall` from CLI (removing/renaming pacgate.exe), skip the
+         deferred CLI cleanup action so Installed Apps / msiexec /x can still unregister cleanly. -->
+    <Property Id="INSTALLED_PACGATE_EXE">
+      <DirectorySearch Id="PacgateBinDirSearch" Path="[LocalAppDataFolder]Programs\pacgate">
+        <FileSearch Id="PacgateExeSearch" Name="pacgate.exe" />
+      </DirectorySearch>
+    </Property>
+
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="UserProgramsDir" Name="Programs">
         <Directory Id="INSTALLFOLDER" Name="pacgate" />
@@ -41,6 +59,7 @@
           Type="integer"
           Value="1"
           KeyPath="yes" />
+        <RemoveFile Id="RemoveOldPacgateExe" Name="pacgate.exe.old" On="uninstall" />
         <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
         <RemoveFolder Id="RemoveUserProgramsDir" Directory="UserProgramsDir" On="uninstall" />
         <File Id="PacgateExe" Source="$(var.ExePath)" Name="pacgate.exe" />
@@ -63,8 +82,8 @@
       <ComponentGroupRef Id="PacgateComponents" />
     </Feature>
 
-    <!-- Stop any running per-user pacgate task before InstallValidate so upgrades and uninstalls
-         never encounter locked pacgate.exe or trigger reboot prompts. -->
+    <!-- Stop any running per-user pacgate task before InstallValidate so upgrades, CLI-to-MSI
+         migrations, and uninstalls never hit locked pacgate.exe or trigger reboot prompts. -->
     <CustomAction
       Id="StopRunningPacgate"
       Directory="LocalAppDataFolder"
@@ -81,7 +100,8 @@
       Impersonate="yes"
       Return="check" />
 
-    <!-- Roll back partial host changes if a fresh install fails inside RunPacgateInstall. -->
+    <!-- Roll back partial host changes ONLY if a truly fresh install (no prior MSI or CLI
+         install) fails inside RunPacgateInstall. -->
     <CustomAction
       Id="RollbackPacgateInstall"
       FileRef="PacgateExe"
@@ -90,7 +110,8 @@
       Impersonate="yes"
       Return="ignore" />
 
-    <!-- Revert task, HKCU\Environment, .wslconfig, and WSL2 on true uninstall (never on upgrade). -->
+    <!-- Revert task, HKCU\Environment, .wslconfig, and WSL2 on true uninstall (never on upgrade,
+         and skipped cleanly if pacgate.exe was already removed by a prior CLI uninstall). -->
     <CustomAction
       Id="RunPacgateUninstall"
       FileRef="PacgateExe"
@@ -100,10 +121,10 @@
       Return="check" />
 
     <InstallExecuteSequence>
-      <Custom Action="StopRunningPacgate" Before="InstallValidate" Condition="Installed OR WIX_UPGRADE_DETECTED" />
-      <Custom Action="RollbackPacgateInstall" Before="RunPacgateInstall" Condition='NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT REMOVE="ALL"' />
+      <Custom Action="StopRunningPacgate" Before="InstallValidate" Condition="INSTALLED_PACGATE_EXE AND (Installed OR WIX_UPGRADE_DETECTED OR EXISTING_CLI_MANIFEST)" />
+      <Custom Action="RollbackPacgateInstall" Before="RunPacgateInstall" Condition='NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT EXISTING_CLI_MANIFEST AND NOT REMOVE="ALL"' />
       <Custom Action="RunPacgateInstall" After="InstallFiles" Condition='NOT REMOVE="ALL"' />
-      <Custom Action="RunPacgateUninstall" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="RunPacgateUninstall" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND INSTALLED_PACGATE_EXE' />
     </InstallExecuteSequence>
   </Package>
 </Wix>

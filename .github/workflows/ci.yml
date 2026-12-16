@@ -112,6 +112,7 @@ jobs:
           if ($LASTEXITCODE -eq 0) { throw "install.cmd unexpectedly succeeded on tampered pacgate.exe" }
           & "$bundleDir\uninstall.cmd" --dry-run
           if ($LASTEXITCODE -eq 0) { throw "uninstall.cmd unexpectedly succeeded on tampered pacgate.exe" }
+          $global:LASTEXITCODE = 0
           Remove-Item -Recurse -Force $bundleDir
       - name: Build per-user WiX v5 MSI and verify live msiexec install/status/uninstall
         shell: pwsh
@@ -181,3 +182,17 @@ jobs:
           if ([Environment]::GetEnvironmentVariable("Path", "User") -like "*$installedDir*") { throw "User Path still contains install dir" }
           $remainingTasks = @(Get-ScheduledTask -TaskName "pacgate-*" -ErrorAction SilentlyContinue)
           if ($remainingTasks.Count -ne 0) { throw "pacgate-* Scheduled Task still exists after MSI uninstall" }
+
+          # 5. Verify MSI removal still succeeds cleanly if user ran `pacgate uninstall` from CLI first
+          $p2 = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", "`"$msiPath`"", "/qn") -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "second msiexec /i failed with exit code $($p2.ExitCode)" }
+          & $installedExe uninstall --yes --no-restart-wsl
+          if ($LASTEXITCODE -ne 0) { throw "CLI self-uninstall failed with $LASTEXITCODE" }
+          $u2 = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/x", "`"$msiPath`"", "/qn", "/l*v", "`"$uninstallLog`"") -Wait -PassThru
+          if ($u2.ExitCode -ne 0) {
+            Write-Host "=== MSI uninstall after CLI uninstall failed (exit $($u2.ExitCode)) — log tail ==="
+            if (Test-Path $uninstallLog) { Get-Content $uninstallLog -Tail 120 }
+            throw "msiexec /x after CLI uninstall failed with exit code $($u2.ExitCode)"
+          }
+          if (Test-Path $installedExe) { throw "Binary remained after CLI + MSI uninstall" }
+          $global:LASTEXITCODE = 0
