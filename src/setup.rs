@@ -447,7 +447,7 @@ where
         port,
         managed_proxy_ports: Vec::new(),
         path_added_dir: None,
-        pending_path_added_dir: None,
+        pending_path_added_dirs: Vec::new(),
         env_managed: false,
         orig_http_proxy: None,
         orig_http_proxy_kind: None,
@@ -518,13 +518,14 @@ where
         {
             stale_dirs.push(prev_dir.clone());
         }
-        if let Some(ref pending_dir) = working_manifest.pending_path_added_dir
-            && !pending_dir.eq_ignore_ascii_case(install_dir_str)
-            && !stale_dirs
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(pending_dir))
-        {
-            stale_dirs.push(pending_dir.clone());
+        for pending_dir in &working_manifest.pending_path_added_dirs {
+            if !pending_dir.eq_ignore_ascii_case(install_dir_str)
+                && !stale_dirs
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(pending_dir))
+            {
+                stale_dirs.push(pending_dir.clone());
+            }
         }
         let moved_install_dir = !stale_dirs.is_empty();
         let mut removed_stale_path = false;
@@ -545,11 +546,18 @@ where
             install_dir_str,
         );
         if added || removed_stale_path {
-            // Retain the old `path_added_dir` AND record the new directory in
-            // `pending_path_added_dir` BEFORE mutating `HKCU\Environment\Path`, so a failed write
-            // never loses track of the previous directory.
-            if added {
-                working_manifest.pending_path_added_dir = Some(install_dir_str.to_owned());
+            // Retain the old `path_added_dir` AND accumulate every in-flight destination in
+            // `pending_path_added_dirs` BEFORE mutating `HKCU\Environment\Path`, so chained
+            // interrupted migrations never lose track of a previously applied directory.
+            if added
+                && !working_manifest
+                    .pending_path_added_dirs
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(install_dir_str))
+            {
+                working_manifest
+                    .pending_path_added_dirs
+                    .push(install_dir_str.to_owned());
             }
             persist_manifest(&ctx.manifest_path(), &working_manifest)?;
             env_store.set_var(
@@ -565,7 +573,7 @@ where
             } else if moved_install_dir {
                 working_manifest.path_added_dir = None;
             }
-            working_manifest.pending_path_added_dir = None;
+            working_manifest.pending_path_added_dirs.clear();
             persist_manifest(&ctx.manifest_path(), &working_manifest)?;
             env_changed = true;
         }
@@ -852,7 +860,7 @@ where
             if let Some(ref dir) = manifest.path_added_dir {
                 let _ = writeln!(out, "  [PLAN] Remove '{dir}' from Windows User PATH");
             }
-            if let Some(ref dir) = manifest.pending_path_added_dir {
+            for dir in &manifest.pending_path_added_dirs {
                 let _ = writeln!(
                     out,
                     "  [PLAN] Remove pending '{dir}' from Windows User PATH"
@@ -973,12 +981,13 @@ where
     if let Some(ref dir) = manifest.path_added_dir {
         path_dirs_to_remove.push(dir.as_str());
     }
-    if let Some(ref dir) = manifest.pending_path_added_dir
-        && !path_dirs_to_remove
+    for dir in &manifest.pending_path_added_dirs {
+        if !path_dirs_to_remove
             .iter()
             .any(|d| d.eq_ignore_ascii_case(dir))
-    {
-        path_dirs_to_remove.push(dir.as_str());
+        {
+            path_dirs_to_remove.push(dir.as_str());
+        }
     }
     if !path_dirs_to_remove.is_empty()
         && let Some(cur_path) = env_store.get_var("Path")?
@@ -1097,7 +1106,7 @@ where
         port: manifest.port,
         managed_proxy_ports: Vec::new(),
         path_added_dir: None,
-        pending_path_added_dir: None,
+        pending_path_added_dirs: Vec::new(),
         env_managed: false,
         orig_http_proxy: None,
         orig_http_proxy_kind: None,
@@ -3927,7 +3936,31 @@ mod tests {
         assert!(env.get("Path").expect("Path").value.contains(&dir_a_str));
         assert!(!env.get("Path").expect("Path").value.contains(&dir_b_str));
 
-        // 3. Clear fault and uninstall: old dir_a MUST be cleanly removed from PATH!
+        // 3. Simulate crash where A -> B PATH write had ALREADY succeeded before the post-write
+        //    manifest checkpoint (manifest still has path_added_dir=A, pending=[B], while PATH has B),
+        //    and the user retries into dir_c which fails on Path write: B MUST still be tracked!
+        env.seed(
+            "Path",
+            &format!(r"%USERPROFILE%\bin;{dir_b_str}"),
+            EnvValueKind::ExpandSz,
+        );
+        let dir_c = tmp.0.join("dir_c");
+        let opts_c = InstallCliOptions {
+            install_dir: Some(dir_c),
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let err_c = run_install(
+            &opts_c, &resolved, "test-os", &ctx, &env, &sched, &wsl, &probe, &DummyPac, DummyDns,
+            &DummyAuth, &mut stdin, &mut out,
+        )
+        .expect_err("injected Path write failure on third dir");
+        assert!(matches!(err_c, SetupError::EnvStoreFailure(_)));
+        assert!(env.get("Path").expect("Path").value.contains(&dir_b_str));
+
+        // 4. Clear fault and uninstall: dir_b MUST be cleanly removed from PATH!
         *env.fail_set_for.lock().expect("lock") = None;
         let uninst = UninstallCliOptions {
             yes: true,
@@ -3946,7 +3979,7 @@ mod tests {
                 &mut stdin,
                 &mut out,
             )
-            .expect("uninstall after failed path migration"),
+            .expect("uninstall after chained failed path migrations"),
             ExitCode::SUCCESS
         );
         assert_eq!(env.get("Path").expect("Path").value, r"%USERPROFILE%\bin");

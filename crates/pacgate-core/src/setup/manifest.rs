@@ -20,6 +20,9 @@ pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Upper bound on tracked pending/managed proxy ports in `install-state.ini`.
 const MAX_MANAGED_PROXY_PORTS: usize = 64;
 
+/// Upper bound on tracked pending PATH migration directories in `install-state.ini`.
+const MAX_PENDING_PATH_DIRS: usize = 64;
+
 /// Persisted record of what `pacgate install` modified so `pacgate uninstall`
 /// reverts only `pacgate`'s changes — even after multiple upgrades.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,9 +35,10 @@ pub struct InstallManifest {
     /// managed endpoints even across chained interrupted port changes.
     pub managed_proxy_ports: Vec<u16>,
     pub path_added_dir: Option<String>,
-    /// Destination directory staged in-flight during an `--install-dir` PATH migration so both
-    /// old and new directories remain tracked until `HKCU\Environment\Path` write completes.
-    pub pending_path_added_dir: Option<String>,
+    /// Destination directories staged in-flight across chained interrupted `--install-dir`
+    /// PATH migrations so every potentially applied directory remains tracked until a
+    /// replacement `HKCU\Environment\Path` write succeeds and commits.
+    pub pending_path_added_dirs: Vec<String>,
     pub env_managed: bool,
     pub orig_http_proxy: Option<String>,
     pub orig_http_proxy_kind: Option<EnvValueKind>,
@@ -64,6 +68,11 @@ impl InstallManifest {
                 "managed_proxy_ports exceeds cap ({MAX_MANAGED_PROXY_PORTS})"
             )));
         }
+        if self.pending_path_added_dirs.len() > MAX_PENDING_PATH_DIRS {
+            return Err(SetupError::ManifestCorrupt(format!(
+                "pending_path_added_dir exceeds cap ({MAX_PENDING_PATH_DIRS})"
+            )));
+        }
         for &p in &self.managed_proxy_ports {
             if p == 0 {
                 return Err(SetupError::InvalidPort(0));
@@ -90,7 +99,7 @@ impl InstallManifest {
         if let Some(ref dir) = self.path_added_dir {
             write_escaped_kv(&mut out, "path_added_dir", dir)?;
         }
-        if let Some(ref dir) = self.pending_path_added_dir {
+        for dir in &self.pending_path_added_dirs {
             write_escaped_kv(&mut out, "pending_path_added_dir", dir)?;
         }
         let _ = writeln!(out, "env_managed={}", self.env_managed);
@@ -145,7 +154,7 @@ impl InstallManifest {
         let mut port: Option<u16> = None;
         let mut managed_proxy_ports: Vec<u16> = Vec::new();
         let mut path_added_dir: Option<String> = None;
-        let mut pending_path_added_dir: Option<String> = None;
+        let mut pending_path_added_dirs: Vec<String> = Vec::new();
         let mut env_managed = false;
         let mut orig_http_proxy: Option<String> = None;
         let mut orig_http_proxy_kind: Option<EnvValueKind> = None;
@@ -223,7 +232,20 @@ impl InstallManifest {
                     }
                 }
                 "path_added_dir" => path_added_dir = Some(val),
-                "pending_path_added_dir" => pending_path_added_dir = Some(val),
+                "pending_path_added_dir" => {
+                    if !val.is_empty()
+                        && !pending_path_added_dirs
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&val))
+                    {
+                        if pending_path_added_dirs.len() >= MAX_PENDING_PATH_DIRS {
+                            return Err(SetupError::ManifestCorrupt(format!(
+                                "pending_path_added_dir exceeds cap ({MAX_PENDING_PATH_DIRS})"
+                            )));
+                        }
+                        pending_path_added_dirs.push(val);
+                    }
+                }
                 "env_managed" => env_managed = parse_bool(&val, key)?,
                 "orig_http_proxy" => orig_http_proxy = Some(val),
                 "orig_http_proxy_kind" => orig_http_proxy_kind = Some(parse_env_kind(&val, key)?),
@@ -283,7 +305,7 @@ impl InstallManifest {
             port,
             managed_proxy_ports,
             path_added_dir,
-            pending_path_added_dir,
+            pending_path_added_dirs,
             env_managed,
             orig_http_proxy,
             orig_http_proxy_kind,
@@ -368,7 +390,7 @@ impl InstallManifest {
             port: next.port,
             managed_proxy_ports: next.managed_proxy_ports.clone(),
             path_added_dir,
-            pending_path_added_dir: next.pending_path_added_dir.clone(),
+            pending_path_added_dirs: next.pending_path_added_dirs.clone(),
             env_managed,
             orig_http_proxy,
             orig_http_proxy_kind,
@@ -471,7 +493,10 @@ mod tests {
             port: 8118,
             managed_proxy_ports: vec![3128, 8118],
             path_added_dir: Some(r"C:\Users\dev\AppData\Local\Programs\pacgate".to_owned()),
-            pending_path_added_dir: Some(r"C:\Users\dev\Applications".to_owned()),
+            pending_path_added_dirs: vec![
+                r"C:\Users\dev\Applications".to_owned(),
+                r"C:\Users\Smith, Alice\pacgate".to_owned(),
+            ],
             env_managed: true,
             orig_http_proxy: Some("http://%PROXY_HOST%:8080".to_owned()),
             orig_http_proxy_kind: Some(EnvValueKind::ExpandSz),
@@ -504,7 +529,7 @@ mod tests {
             port: 3128,
             managed_proxy_ports: vec![3128],
             path_added_dir: Some(r"C:\Users\dev\AppData\Local\Programs\pacgate".to_owned()),
-            pending_path_added_dir: None,
+            pending_path_added_dirs: Vec::new(),
             env_managed: true,
             orig_http_proxy: Some("http://%CORP_PROXY%:8080".to_owned()),
             orig_http_proxy_kind: Some(EnvValueKind::ExpandSz),
@@ -532,7 +557,7 @@ mod tests {
             port: 3129,
             managed_proxy_ports: vec![3129],
             path_added_dir: None,
-            pending_path_added_dir: None,
+            pending_path_added_dirs: Vec::new(),
             env_managed: true,
             orig_http_proxy: Some("http://127.0.0.1:3128".to_owned()),
             orig_http_proxy_kind: Some(EnvValueKind::Sz),
