@@ -115,6 +115,7 @@ jobs:
           & "$bundleDir\uninstall.cmd" --yes --no-restart-wsl
           if ($LASTEXITCODE -ne 0) { throw "live uninstall.cmd failed with $LASTEXITCODE" }
           if (Test-Path $zipInstalledExe) { throw "Binary remained after live uninstall.cmd: $zipInstalledExe" }
+          if (Test-Path "$zipInstalledExe.old") { throw "Orphaned process forced .old rename during live uninstall.cmd" }
 
           # Tampering pacgate.exe must fail closed inside install.cmd and uninstall.cmd.
           Add-Content -Path "$bundleDir\pacgate.exe" -Value "tampered" -NoNewline

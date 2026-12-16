@@ -21,7 +21,7 @@ use pacgate_core::server::ProxyServer;
 use pacgate_core::traits::PolicyStore;
 use pacgate_win32::{
     PLATFORM_NAME, WinDnsCnameResolver, WinHklmPolicyStore, WinHttpPacResolver,
-    WinSspiKerberosAuth, WinUserEnvStore, install_ctrl_handler,
+    WinSspiKerberosAuth, WinUserEnvStore, install_ctrl_handler, watch_headless_parent_exit,
 };
 
 use crate::cli::{RunMode, parse_args, usage_text};
@@ -30,8 +30,8 @@ use crate::logfile::{
     default_log_file_path,
 };
 use crate::setup::{
-    SetupContext, TcpLoopbackProbe, WinTaskScheduler, WinWslController, run_install, run_status,
-    run_uninstall,
+    SetupContext, TcpLoopbackProbe, WinTaskScheduler, WinWslController, run_install,
+    run_start_only, run_status, run_uninstall,
 };
 
 fn main() -> ExitCode {
@@ -56,6 +56,39 @@ fn main() -> ExitCode {
                 env!("CARGO_PKG_VERSION")
             );
             return ExitCode::SUCCESS;
+        }
+        RunMode::Install(ref opts) if opts.start_only => {
+            let ctx = match SetupContext::from_host_env() {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let fallback_port = WinHklmPolicyStore::new()
+                .load_hklm_policy()
+                .ok()
+                .flatten()
+                .and_then(|p| p.listen_port)
+                .filter(|&p| p > 0)
+                .unwrap_or(pacgate_core::policy::DEFAULT_LISTEN_PORT);
+            let scheduler = WinTaskScheduler::new(ctx.state_dir.clone());
+            let probe = TcpLoopbackProbe;
+            let mut stdout = io::stdout().lock();
+            return match run_start_only(
+                opts.dry_run,
+                fallback_port,
+                &ctx,
+                &scheduler,
+                &probe,
+                &mut stdout,
+            ) {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
         }
         RunMode::Uninstall(ref opts) => {
             // Dispatch uninstall independently of HKLM runtime policy validation so a broken or
@@ -241,6 +274,7 @@ fn main() -> ExitCode {
     if let Err(err) = install_ctrl_handler(Arc::clone(&shutdown)) {
         eprintln!("warning: {err}");
     }
+    watch_headless_parent_exit(Arc::clone(&shutdown));
 
     let auth = WinSspiKerberosAuth::new();
     let engine = ProxyEngine::new(resolved.config, pac, dns, auth, logger, shutdown);

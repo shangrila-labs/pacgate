@@ -14,7 +14,7 @@ pub mod sspi;
 pub mod sysenv;
 pub mod winhttp;
 
-pub use ctrl::{install_ctrl_handler, notify_shutdown_complete};
+pub use ctrl::{install_ctrl_handler, notify_shutdown_complete, watch_headless_parent_exit};
 pub use dns::WinDnsCnameResolver;
 pub use registry::{HKLM_POLICY_SUBKEY, WinHklmPolicyStore};
 pub use sspi::WinSspiKerberosAuth;

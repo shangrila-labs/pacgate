@@ -22,6 +22,7 @@ pub const DEFAULT_DIAGNOSE_URLS: [&str; 3] = [
 pub struct InstallCliOptions {
     pub install_dir: Option<PathBuf>,
     pub in_place: bool,
+    pub start_only: bool,
     pub no_path: bool,
     pub no_env: bool,
     pub no_wsl: bool,
@@ -109,6 +110,7 @@ PROXY & DIAGNOSTIC OPTIONS:\n\
 INSTALL OPTIONS (`pacgate install`):\n\
         --install-dir <DIR>         Target directory (default: %LOCALAPPDATA%\\Programs\\pacgate)\n\
         --in-place                  Register current executable without copying\n\
+        --start-only                Start an existing stopped logon task and exit\n\
     -p, --port <1..65535>           Loopback proxy port (subject to HKLM GPO locks)\n\
         --no-path                   Do not add install directory to Windows User PATH\n\
         --no-env                    Do not set HKCU\\Environment proxy variables\n\
@@ -287,6 +289,11 @@ fn parse_install_args(items: &[String]) -> Result<ParsedCli, String> {
         }
         if arg == "--in-place" {
             opts.in_place = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--start-only" {
+            opts.start_only = true;
             i = i.saturating_add(1);
             continue;
         }
@@ -650,6 +657,7 @@ mod tests {
             RunMode::Install(InstallCliOptions {
                 install_dir: Some(PathBuf::from(r"C:\Users\dev\Applications")),
                 in_place: false,
+                start_only: false,
                 no_path: true,
                 no_env: false,
                 no_wsl: false,
@@ -660,6 +668,16 @@ mod tests {
                 yes: true,
                 dry_run: true,
                 skip_diagnose: true,
+            })
+        );
+
+        let start_only = parse_args(["install", "--start-only", "--yes"]).expect("start-only");
+        assert_eq!(
+            start_only.mode,
+            RunMode::Install(InstallCliOptions {
+                start_only: true,
+                yes: true,
+                ..InstallCliOptions::default()
             })
         );
 

@@ -799,6 +799,65 @@ where
     Ok(ExitCode::SUCCESS)
 }
 
+/// Executes `pacgate install --start-only`: starts an already-registered per-user Scheduled Task
+/// when it is currently stopped (`TaskState::Ready`) without mutating binaries, environment
+/// variables, manifests, or WSL configuration.
+///
+/// Dispatched independently of HKLM runtime policy validation so MSI upgrade rollbacks can
+/// restore a previously stopped task cleanly even if an invalid GPO policy aborted the upgrade.
+pub fn run_start_only<T, P, Out>(
+    dry_run: bool,
+    fallback_port: u16,
+    ctx: &SetupContext,
+    scheduler: &T,
+    probe: &P,
+    out: &mut Out,
+) -> Result<ExitCode, SetupError>
+where
+    T: TaskScheduler,
+    P: LoopbackProbe,
+    Out: Write,
+{
+    let task_name = ctx.task_name();
+    let existing_manifest = load_manifest_if_exists(&ctx.manifest_path()).ok().flatten();
+    let port = existing_manifest.as_ref().map_or(fallback_port, |m| m.port);
+
+    if dry_run {
+        let _ = writeln!(
+            out,
+            "[PLAN] Start existing Scheduled Task '{task_name}' if registered and stopped (port {port})"
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    match scheduler.query_task(&task_name)? {
+        TaskState::Ready => {
+            scheduler.start_task(&task_name)?;
+            let _ = wait_for_port_listening(probe, port, Duration::from_secs(3));
+            let _ = writeln!(out, "Started '{task_name}'.");
+        }
+        TaskState::Running => {
+            let _ = writeln!(out, "Task '{task_name}' is already running.");
+        }
+        TaskState::Disabled => {
+            let _ = writeln!(out, "Task '{task_name}' is disabled; not starting.");
+        }
+        TaskState::NotInstalled => {
+            let _ = writeln!(
+                out,
+                "Task '{task_name}' is not registered; nothing to start."
+            );
+        }
+        TaskState::Unknown(state) => {
+            let _ = writeln!(
+                out,
+                "Task '{task_name}' is in state '{state}'; skipping start."
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Executes `pacgate uninstall` (reversibly restoring pre-pacgate state from `install-state.ini`).
 ///
 /// Independent of runtime `HKLM\SOFTWARE\Policies\pacgate` validation so invalid runtime policy
@@ -4370,5 +4429,61 @@ mod tests {
             .map(|e| e.expect("entry").file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(entries, vec!["install-state.ini".to_owned()]);
+    }
+
+    #[test]
+    fn start_only_restarts_only_ready_tasks_and_respects_dry_run() {
+        let tmp = TempTestDir::new("start_only");
+        let ctx = make_ctx(&tmp.0);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let probe = MockProbe(std::sync::Arc::clone(&listening));
+        let task_name = ctx.task_name();
+
+        // NotInstalled -> no-op.
+        let mut out = Vec::new();
+        assert_eq!(
+            super::run_start_only(false, 3128, &ctx, &sched, &probe, &mut out).expect("not inst"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            sched.query_task(&task_name).expect("q"),
+            TaskState::NotInstalled
+        );
+
+        // Ready + dry_run -> does not start.
+        sched
+            .create_task_from_xml(&task_name, "<Task/>")
+            .expect("seed");
+        out.clear();
+        assert_eq!(
+            super::run_start_only(true, 3128, &ctx, &sched, &probe, &mut out).expect("dry run"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(sched.query_task(&task_name).expect("q"), TaskState::Ready);
+
+        // Ready -> starts task.
+        out.clear();
+        assert_eq!(
+            super::run_start_only(false, 3128, &ctx, &sched, &probe, &mut out).expect("start"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(sched.query_task(&task_name).expect("q"), TaskState::Running);
+
+        // Disabled -> never started.
+        sched
+            .tasks
+            .lock()
+            .expect("lock")
+            .insert(task_name.clone(), TaskState::Disabled);
+        out.clear();
+        assert_eq!(
+            super::run_start_only(false, 3128, &ctx, &sched, &probe, &mut out).expect("disabled"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            sched.query_task(&task_name).expect("q"),
+            TaskState::Disabled
+        );
     }
 }

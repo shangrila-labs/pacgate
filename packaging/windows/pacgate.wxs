@@ -16,6 +16,7 @@
       Manufacturer="shangrila-labs" />
 
     <MajorUpgrade
+      Schedule="afterInstallInitialize"
       DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
 
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
@@ -87,8 +88,19 @@
     <CustomAction
       Id="StopRunningPacgate"
       Directory="LocalAppDataFolder"
-      ExeCommand='"[INSTALLFOLDER]pacgate.exe" uninstall --stop-only --yes'
+      ExeCommand='"[INSTALLED_PACGATE_EXE]" uninstall --stop-only --yes'
       Execute="immediate"
+      Return="ignore" />
+
+    <!-- If an upgrade, reinstall, or CLI-to-MSI migration rolls back after StopRunningPacgate
+         stopped the prior task, restart the restored task once Windows Installer has rolled back
+         InstallFiles and RemoveExistingProducts (MajorUpgrade Schedule="afterInstallInitialize"). -->
+    <CustomAction
+      Id="RollbackRestartPacgate"
+      Directory="LocalAppDataFolder"
+      ExeCommand='"[INSTALLED_PACGATE_EXE]" install --start-only --yes'
+      Execute="rollback"
+      Impersonate="yes"
       Return="ignore" />
 
     <!-- Configure Scheduled Task, HKCU\Environment, and WSL2 non-interactively after files land. -->
@@ -122,6 +134,7 @@
 
     <InstallExecuteSequence>
       <Custom Action="StopRunningPacgate" Before="InstallValidate" Condition="INSTALLED_PACGATE_EXE AND (Installed OR WIX_UPGRADE_DETECTED OR EXISTING_CLI_MANIFEST)" />
+      <Custom Action="RollbackRestartPacgate" Before="RemoveExistingProducts" Condition='INSTALLED_PACGATE_EXE AND (Installed OR WIX_UPGRADE_DETECTED OR EXISTING_CLI_MANIFEST) AND NOT REMOVE="ALL"' />
       <Custom Action="RollbackPacgateInstall" Before="RunPacgateInstall" Condition='NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT EXISTING_CLI_MANIFEST AND NOT REMOVE="ALL"' />
       <Custom Action="RunPacgateInstall" After="InstallFiles" Condition='NOT REMOVE="ALL"' />
       <Custom Action="RunPacgateUninstall" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND INSTALLED_PACGATE_EXE' />

@@ -147,6 +147,18 @@ pub mod win {
     /// Typed opaque Windows window handle (never raw `*mut c_void`).
     pub type HWnd = *mut OpaqueHWnd;
 
+    /// Opaque handle backing Win32 kernel object `HANDLE` (`ANSSI-PA-074 R44`).
+    #[repr(C)]
+    pub struct OpaqueHandle {
+        _private: [u8; 0],
+    }
+
+    /// Typed opaque Windows kernel handle (never raw `*mut c_void`).
+    pub type KernelHandle = *mut OpaqueHandle;
+
+    /// Predefined `INVALID_HANDLE_VALUE` (`(HANDLE)(LONG_PTR)-1`).
+    pub const INVALID_HANDLE_VALUE: KernelHandle = usize::MAX as KernelHandle;
+
     /// Predefined `HKEY_CURRENT_USER` pseudo-handle (`((HKEY)(ULONG_PTR)((LONG)0x80000001))`).
     /// Must be sign-extended to `0xFFFF_FFFF_8000_0001` on 64-bit Windows (`winreg.h`).
     const HKEY_CURRENT_USER_BITS: usize = (0x8000_0001_u32 as i32 as isize) as usize;
@@ -242,12 +254,40 @@ pub mod win {
     pub const SMTO_ABORTIFHUNG: u32 = 0x0002;
     pub const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x0000_0004;
 
-    // --- Console control events ---
+    // --- Console control events & process supervision ---
     pub const CTRL_C_EVENT: u32 = 0;
     pub const CTRL_BREAK_EVENT: u32 = 1;
     pub const CTRL_CLOSE_EVENT: u32 = 2;
     pub const CTRL_LOGOFF_EVENT: u32 = 5;
     pub const CTRL_SHUTDOWN_EVENT: u32 = 6;
+    pub const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    pub const SYNCHRONIZE: u32 = 0x0010_0000;
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const INFINITE: u32 = 0xFFFF_FFFF;
+    pub const WAIT_OBJECT_0: u32 = 0;
+
+    /// Win32 `FILETIME`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct FileTime {
+        pub dw_low_date_time: u32,
+        pub dw_high_date_time: u32,
+    }
+
+    /// Win32 `PROCESSENTRY32W` (`tlhelp32.h`).
+    #[repr(C)]
+    pub struct ProcessEntry32W {
+        pub dw_size: u32,
+        pub cnt_usage: u32,
+        pub th32_process_id: u32,
+        pub th32_default_heap_id: usize,
+        pub th32_module_id: u32,
+        pub cnt_threads: u32,
+        pub th32_parent_process_id: u32,
+        pub pc_pri_class_base: i32,
+        pub dw_flags: u32,
+        pub sz_exe_file: [u16; 260],
+    }
 
     /// Win32 `WINHTTP_CURRENT_USER_IE_PROXY_CONFIG`.
     #[repr(C)]
@@ -375,10 +415,17 @@ pub mod win {
     }
 
     // Compile-time x86_64 MSVC ABI layout assertions verifying exact byte sizes and offsets
-    // against Microsoft Windows SDK headers (`winhttp.h`, `windns.h`, `sspi.h`).
+    // against Microsoft Windows SDK headers (`winhttp.h`, `windns.h`, `sspi.h`, `tlhelp32.h`).
     #[cfg(target_arch = "x86_64")]
     const _: () = {
         use core::mem::{offset_of, size_of};
+
+        assert!(size_of::<FileTime>() == 8);
+        assert!(size_of::<ProcessEntry32W>() == 568);
+        assert!(offset_of!(ProcessEntry32W, th32_process_id) == 8);
+        assert!(offset_of!(ProcessEntry32W, th32_default_heap_id) == 16);
+        assert!(offset_of!(ProcessEntry32W, th32_parent_process_id) == 32);
+        assert!(offset_of!(ProcessEntry32W, sz_exe_file) == 44);
 
         assert!(size_of::<WinHttpCurrentUserIeProxyConfig>() == 32);
         assert!(offset_of!(WinHttpCurrentUserIeProxyConfig, f_auto_detect) == 0);
@@ -449,6 +496,31 @@ pub mod win {
         pub fn GetLastError() -> u32;
         pub fn SetLastError(dw_err_code: u32);
         pub fn GlobalFree(hmem: *mut u16) -> *mut u16;
+        pub fn CloseHandle(h_object: KernelHandle) -> i32;
+        pub fn GetCurrentProcess() -> KernelHandle;
+        pub fn GetCurrentProcessId() -> u32;
+        pub fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> KernelHandle;
+        pub fn Process32FirstW(h_snapshot: KernelHandle, lppe: *mut ProcessEntry32W) -> i32;
+        pub fn Process32NextW(h_snapshot: KernelHandle, lppe: *mut ProcessEntry32W) -> i32;
+        pub fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> KernelHandle;
+        pub fn QueryFullProcessImageNameW(
+            h_process: KernelHandle,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        pub fn GetProcessTimes(
+            h_process: KernelHandle,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        pub fn WaitForSingleObject(h_handle: KernelHandle, dw_milliseconds: u32) -> u32;
         pub fn MoveFileExW(
             lp_existing_file_name: *const u16,
             lp_new_file_name: *const u16,
