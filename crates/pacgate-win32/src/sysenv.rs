@@ -65,7 +65,7 @@ mod platform {
         KEY_SET_VALUE, KEY_WOW64_64KEY, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW, REG_DWORD,
         REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
         RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, SMTO_ABORTIFHUNG,
-        SendMessageTimeoutW, WM_SETTINGCHANGE,
+        SendMessageTimeoutW, SetLastError, WM_SETTINGCHANGE,
     };
     use crate::ffi::{bytes_to_u16_le, decode_reg_sz, to_wide_nul, u16_to_le_bytes};
 
@@ -355,6 +355,9 @@ mod platform {
             let wide_env = to_wide_nul("Environment")
                 .map_err(|e| SetupError::EnvStoreFailure(e.to_owned()))?;
             let mut result: usize = 0;
+            // SAFETY: Per Microsoft docs for `SendMessageTimeoutW`, clear thread-local last error
+            // first so a zero return without setting last-error never reads a stale Win32 code.
+            unsafe { SetLastError(ERROR_SUCCESS) };
             // SAFETY: `wide_env` is a valid NUL-terminated UTF-16 string ("Environment")
             // living across the synchronous call, and `result` is a valid out-pointer.
             let status = unsafe {
@@ -434,6 +437,8 @@ mod platform {
     /// lives in `HKLM`), allowing per-user uninstalls to degrade gracefully without failing.
     pub fn schedule_delete_on_reboot(path: &Path) -> Result<bool, SetupError> {
         let wide = os_str_to_wide_nul(path.as_os_str())?;
+        // SAFETY: Clear thread-local last error before calling `MoveFileExW`.
+        unsafe { SetLastError(ERROR_SUCCESS) };
         // SAFETY: `wide` is NUL-terminated UTF-16 and `lp_new_file_name` is NULL as documented
         // for `MOVEFILE_DELAY_UNTIL_REBOOT` deletion.
         let ok = unsafe { MoveFileExW(wide.as_ptr(), ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };

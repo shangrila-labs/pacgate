@@ -447,6 +447,7 @@ pub mod win {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         pub fn GetLastError() -> u32;
+        pub fn SetLastError(dw_err_code: u32);
         pub fn GlobalFree(hmem: *mut u16) -> *mut u16;
         pub fn MoveFileExW(
             lp_existing_file_name: *const u16,
