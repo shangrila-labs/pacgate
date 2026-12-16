@@ -59,7 +59,7 @@ jobs:
   quality-windows:
     name: Quality (Windows)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -78,5 +78,146 @@ jobs:
         run: cargo build --release --locked --bin pacgate
       - name: Verify static CRT and OS-DLL import allowlist
         run: python .github/scripts/check_windows_imports.py target/release/pacgate.exe
-      - name: Smoke-test binary invocation
-        run: .\target\release\pacgate.exe --version
+      - name: Smoke-test binary CLI & dry-run setup
+        shell: pwsh
+        run: |
+          .\target\release\pacgate.exe --version
+          .\target\release\pacgate.exe install --dry-run
+          .\target\release\pacgate.exe uninstall --dry-run
+      - name: Build deterministic Windows ZIP bundle and verify install.cmd
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = (python -c "import json, subprocess; m=json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps','--format-version','1'])); print(next(p['version'] for p in m['packages'] if p['name']=='pacgate'))").Trim()
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          python .github/scripts/generate_sbom.py --output dist/pacgate.cdx.json
+          $zipPath = "dist/pacgate-$ver-x86_64-pc-windows-msvc.zip"
+          python .github/scripts/package_windows.py `
+            --exe target/release/pacgate.exe `
+            --sbom dist/pacgate.cdx.json `
+            --zip-out $zipPath
+
+          # Test install.cmd and uninstall.cmd extracted into a directory containing spaces.
+          $bundleDir = Join-Path (Resolve-Path dist).Path "bundle test"
+          if (Test-Path $bundleDir) { Remove-Item -Recurse -Force $bundleDir }
+          Expand-Archive -Path $zipPath -DestinationPath $bundleDir
+          & "$bundleDir\install.cmd" --dry-run
+          if ($LASTEXITCODE -ne 0) { throw "install.cmd --dry-run failed with $LASTEXITCODE" }
+          & "$bundleDir\uninstall.cmd" --dry-run
+          if ($LASTEXITCODE -ne 0) { throw "uninstall.cmd --dry-run failed with $LASTEXITCODE" }
+
+          # Live ZIP install -> status -> uninstall round-trip from a path containing spaces.
+          & "$bundleDir\install.cmd" --yes --no-restart-wsl --skip-diagnose
+          if ($LASTEXITCODE -ne 0) { throw "live install.cmd failed with $LASTEXITCODE" }
+          $zipInstalledExe = Join-Path $env:LOCALAPPDATA "Programs\pacgate\pacgate.exe"
+          & $zipInstalledExe status
+          if ($LASTEXITCODE -ne 0) { throw "pacgate status failed after live install.cmd ($LASTEXITCODE)" }
+          & "$bundleDir\uninstall.cmd" --yes --no-restart-wsl
+          if ($LASTEXITCODE -ne 0) { throw "live uninstall.cmd failed with $LASTEXITCODE" }
+          if (Test-Path $zipInstalledExe) { throw "Binary remained after live uninstall.cmd: $zipInstalledExe" }
+          if (Test-Path "$zipInstalledExe.old") { throw "Orphaned process forced .old rename during live uninstall.cmd" }
+
+          # Tampering pacgate.exe must fail closed inside install.cmd and uninstall.cmd.
+          Add-Content -Path "$bundleDir\pacgate.exe" -Value "tampered" -NoNewline
+          & "$bundleDir\install.cmd" --dry-run
+          if ($LASTEXITCODE -eq 0) { throw "install.cmd unexpectedly succeeded on tampered pacgate.exe" }
+          & "$bundleDir\uninstall.cmd" --dry-run
+          if ($LASTEXITCODE -eq 0) { throw "uninstall.cmd unexpectedly succeeded on tampered pacgate.exe" }
+          $global:LASTEXITCODE = 0
+          Remove-Item -Recurse -Force $bundleDir
+      - name: Build per-user WiX v5 MSI and verify live msiexec install/status/uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = (python -c "import json, subprocess; m=json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps','--format-version','1'])); print(next(p['version'] for p in m['packages'] if p['name']=='pacgate'))").Trim()
+          dotnet tool install --tool-path .wix wix --version 5.0.2
+          $msiPath = (Join-Path (Resolve-Path dist).Path "pacgate-$ver-x86_64.msi")
+          .\.wix\wix.exe build packaging\windows\pacgate.wxs `
+            -arch x64 `
+            -d "Version=$ver" `
+            -d "ExePath=target\release\pacgate.exe" `
+            -d "LicensePath=LICENSE" `
+            -d "SbomPath=dist\pacgate.cdx.json" `
+            -o $msiPath
+
+          $installLog = (Join-Path (Resolve-Path dist).Path "msi-install.log")
+          $uninstallLog = (Join-Path (Resolve-Path dist).Path "msi-uninstall.log")
+
+          function Show-MsiLogErrors([string]$LogPath) {
+            if (-not (Test-Path $LogPath)) { return }
+            $matches = Get-Content $LogPath | Select-String -Pattern "Return value 3|Error 17|CustomAction|RunPacgate|StopRunning|RollbackPacgate|Action ended" -Context 2,2
+            if ($matches) {
+              $matches | ForEach-Object { $_.ToString() }
+            } else {
+              Get-Content $LogPath -Tail 200
+            }
+          }
+
+          # 1. Live per-user silent install
+          $p = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", "`"$msiPath`"", "/qn", "/l*v", "`"$installLog`"") -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Write-Host "=== MSI install failed (exit $($p.ExitCode)) — relevant log lines ==="
+            Show-MsiLogErrors $installLog
+            throw "msiexec /i failed with exit code $($p.ExitCode)"
+          }
+
+          # 2. Verify installed binary, HKCU\Environment, Scheduled Task, and live `pacgate status`
+          $installedDir = Join-Path $env:LOCALAPPDATA "Programs\pacgate"
+          $installedExe = Join-Path $installedDir "pacgate.exe"
+          $manifestPath = Join-Path $env:LOCALAPPDATA "pacgate\install-state.ini"
+          if (-not (Test-Path $installedExe)) { throw "Missing installed binary: $installedExe" }
+          if (-not (Test-Path $manifestPath)) { throw "Missing install manifest: $manifestPath" }
+
+          $httpProxy = [Environment]::GetEnvironmentVariable("HTTP_PROXY", "User")
+          $httpsProxy = [Environment]::GetEnvironmentVariable("HTTPS_PROXY", "User")
+          $noProxy = [Environment]::GetEnvironmentVariable("NO_PROXY", "User")
+          $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+          if ($httpProxy -ne "http://127.0.0.1:3128") { throw "Unexpected User HTTP_PROXY: $httpProxy" }
+          if ($httpsProxy -ne "http://127.0.0.1:3128") { throw "Unexpected User HTTPS_PROXY: $httpsProxy" }
+          if ($noProxy -notmatch "127\.0\.0\.1") { throw "Unexpected User NO_PROXY: $noProxy" }
+          if ($userPath -notlike "*$installedDir*") { throw "User Path missing install dir: $userPath" }
+
+          $tasks = @(Get-ScheduledTask -TaskName "pacgate-*" -ErrorAction SilentlyContinue)
+          if ($tasks.Count -lt 1) { throw "Expected per-user pacgate-* Scheduled Task after MSI install" }
+
+          & $installedExe status
+          if ($LASTEXITCODE -ne 0) {
+            $logFile = Join-Path $env:LOCALAPPDATA "pacgate\logs\pacgate.log"
+            if (Test-Path $logFile) { Get-Content $logFile -Tail 40 }
+            throw "pacgate status returned non-zero ($LASTEXITCODE) after MSI install"
+          }
+
+          # 3. Live silent uninstall
+          $u = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/x", "`"$msiPath`"", "/qn", "/l*v", "`"$uninstallLog`"") -Wait -PassThru
+          if ($u.ExitCode -ne 0) {
+            Write-Host "=== MSI uninstall failed (exit $($u.ExitCode)) — relevant log lines ==="
+            Show-MsiLogErrors $uninstallLog
+            throw "msiexec /x failed with exit code $($u.ExitCode)"
+          }
+
+          # 4. Verify complete, clean revert
+          if (Test-Path $installedExe) { throw "Installed binary still exists after MSI uninstall: $installedExe" }
+          if (Test-Path $manifestPath) { throw "Install manifest still exists after MSI uninstall: $manifestPath" }
+          if ([Environment]::GetEnvironmentVariable("HTTP_PROXY", "User")) { throw "User HTTP_PROXY was not reverted" }
+          if ([Environment]::GetEnvironmentVariable("HTTPS_PROXY", "User")) { throw "User HTTPS_PROXY was not reverted" }
+          if ([Environment]::GetEnvironmentVariable("Path", "User") -like "*$installedDir*") { throw "User Path still contains install dir" }
+          $remainingTasks = @(Get-ScheduledTask -TaskName "pacgate-*" -ErrorAction SilentlyContinue)
+          if ($remainingTasks.Count -ne 0) { throw "pacgate-* Scheduled Task still exists after MSI uninstall" }
+
+          # 5. Verify MSI removal still succeeds cleanly if user ran `pacgate uninstall` from CLI first
+          $p2 = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", "`"$msiPath`"", "/qn", "/l*v", "`"$installLog`"") -Wait -PassThru
+          if ($p2.ExitCode -ne 0) {
+            Write-Host "=== Second MSI install failed (exit $($p2.ExitCode)) — relevant log lines ==="
+            Show-MsiLogErrors $installLog
+            throw "second msiexec /i failed with exit code $($p2.ExitCode)"
+          }
+          & $installedExe uninstall --yes --no-restart-wsl
+          if ($LASTEXITCODE -ne 0) { throw "CLI self-uninstall failed with $LASTEXITCODE" }
+          $u2 = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/x", "`"$msiPath`"", "/qn", "/l*v", "`"$uninstallLog`"") -Wait -PassThru
+          if ($u2.ExitCode -ne 0) {
+            Write-Host "=== MSI uninstall after CLI uninstall failed (exit $($u2.ExitCode)) — relevant log lines ==="
+            Show-MsiLogErrors $uninstallLog
+            throw "msiexec /x after CLI uninstall failed with exit code $($u2.ExitCode)"
+          }
+          if (Test-Path $installedExe) { throw "Binary remained after CLI + MSI uninstall" }
+          $global:LASTEXITCODE = 0

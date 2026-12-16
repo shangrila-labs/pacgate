@@ -9,6 +9,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -18,6 +19,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import check_windows_imports  # noqa: E402
 import check_zero_deps  # noqa: E402
 import generate_sbom  # noqa: E402
+import package_windows  # noqa: E402
 
 
 def build_minimal_pe32plus(dll_names: list[str]) -> bytes:
@@ -154,9 +156,13 @@ class SbomTests(unittest.TestCase):
 
 class WindowsImportsTests(unittest.TestCase):
     def test_accepts_static_crt_os_dlls(self) -> None:
-        pe = build_minimal_pe32plus(["KERNEL32.dll", "WS2_32.dll", "WINHTTP.dll", "SECUR32.dll"])
+        pe = build_minimal_pe32plus(
+            ["KERNEL32.dll", "WS2_32.dll", "WINHTTP.dll", "SECUR32.dll", "USER32.dll"]
+        )
         dlls = check_windows_imports.parse_pe32plus_imports(pe)
-        self.assertEqual(dlls, ["KERNEL32.dll", "SECUR32.dll", "WINHTTP.dll", "WS2_32.dll"])
+        self.assertEqual(
+            dlls, ["KERNEL32.dll", "SECUR32.dll", "USER32.dll", "WINHTTP.dll", "WS2_32.dll"]
+        )
         self.assertEqual(check_windows_imports.validate_dlls(dlls), [])
 
     def test_rejects_dynamic_vcruntime_and_unknown_dlls(self) -> None:
@@ -214,6 +220,121 @@ class ReleasePleaseConfigTests(unittest.TestCase):
         self.assertEqual(next_version("0.1.0", "feat: add diagnose probe"), "0.2.0")
         self.assertEqual(next_version("0.1.0", "feat!: tighten allowlist"), "0.2.0")
         self.assertEqual(next_version("0.2.0", "chore: graduate", release_as="1.0.0"), "1.0.0")
+
+
+class PackagingTests(unittest.TestCase):
+    def test_builds_deterministic_zip_and_detects_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            exe = tmp_path / "pacgate.exe"
+            sbom = tmp_path / "pacgate.cdx.json"
+            exe.write_bytes(b"MZ-SYNTHETIC-PACGATE-EXE")
+            sbom.write_text('{"bomFormat": "CycloneDX"}\n', encoding="utf-8")
+
+            zip_a = tmp_path / "bundle-a.zip"
+            zip_b = tmp_path / "bundle-b.zip"
+
+            rc_a = package_windows.main(
+                [
+                    "--exe",
+                    str(exe),
+                    "--sbom",
+                    str(sbom),
+                    "--license",
+                    str(REPO_ROOT / "LICENSE"),
+                    "--packaging-dir",
+                    str(REPO_ROOT / "packaging" / "windows"),
+                    "--zip-out",
+                    str(zip_a),
+                ]
+            )
+            self.assertEqual(rc_a, 0)
+
+            # Rebuilding into a separate path must produce bit-for-bit identical bytes.
+            rc_b = package_windows.main(
+                [
+                    "--exe",
+                    str(exe),
+                    "--sbom",
+                    str(sbom),
+                    "--license",
+                    str(REPO_ROOT / "LICENSE"),
+                    "--packaging-dir",
+                    str(REPO_ROOT / "packaging" / "windows"),
+                    "--zip-out",
+                    str(zip_b),
+                ]
+            )
+            self.assertEqual(rc_b, 0)
+            self.assertEqual(zip_a.read_bytes(), zip_b.read_bytes())
+            self.assertEqual(package_windows.verify_zip_hashes(zip_a), [])
+
+            with zipfile.ZipFile(zip_a, "r") as zf:
+                self.assertEqual(
+                    zf.namelist(),
+                    [
+                        "LICENSE",
+                        "README.txt",
+                        "SHA256SUMS.txt",
+                        "install.cmd",
+                        "pacgate.cdx.json",
+                        "pacgate.exe",
+                        "uninstall.cmd",
+                    ],
+                )
+                for cmd_name in ("install.cmd", "uninstall.cmd", "README.txt"):
+                    raw = zf.read(cmd_name)
+                    self.assertIn(b"\r\n", raw)
+                    self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+                sums = zf.read("SHA256SUMS.txt")
+                self.assertNotIn(b"\r", sums)
+                self.assertIn("pacgate.exe", sums.decode("utf-8"))
+
+            # Tampering with pacgate.exe inside the archive must be caught by verify_zip_hashes.
+            tampered = tmp_path / "tampered.zip"
+            with zipfile.ZipFile(zip_a, "r") as zin, zipfile.ZipFile(tampered, "w") as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "pacgate.exe":
+                        data = b"MZ-TAMPERED"
+                    zout.writestr(item, data)
+            errors = package_windows.verify_zip_hashes(tampered)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("pacgate.exe", errors[0])
+
+    def test_writes_unified_sorted_sha256sums(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            a = tmp_path / "pacgate-0.2.0-x86_64.msi"
+            b = tmp_path / "pacgate-0.2.0-x86_64-pc-windows-msvc.zip"
+            c = tmp_path / "pacgate.cdx.json"
+            for f, payload in ((a, b"msi"), (b, b"zip"), (c, b"sbom")):
+                f.write_bytes(payload)
+            out = tmp_path / "SHA256SUMS.txt"
+            rc = package_windows.main(
+                [
+                    "--sha256sums-out",
+                    str(out),
+                    "--hash-file",
+                    str(a),
+                    "--hash-file",
+                    str(b),
+                    "--hash-file",
+                    str(c),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            lines = out.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertEqual(
+                [line.split("  ", 1)[1] for line in lines],
+                [
+                    "pacgate-0.2.0-x86_64-pc-windows-msvc.zip",
+                    "pacgate-0.2.0-x86_64.msi",
+                    "pacgate.cdx.json",
+                ],
+            )
+            self.assertNotIn(b"\r", out.read_bytes())
 
 
 if __name__ == "__main__":

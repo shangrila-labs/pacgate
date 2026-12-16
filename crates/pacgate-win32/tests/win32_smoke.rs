@@ -2,9 +2,9 @@
 
 //! Live Windows OS DLL smoke tests executed on `windows-latest` CI.
 //!
-//! Exercises real `winhttp.dll`, `dnsapi.dll`, `secur32.dll`, `advapi32.dll`, and
-//! `kernel32.dll` bindings to validate ABI struct layouts, RAII cleanup, and `!ntlm`
-//! SSPI credential acquisition on genuine Windows runners.
+//! Exercises real `winhttp.dll`, `dnsapi.dll`, `secur32.dll`, `advapi32.dll`, `kernel32.dll`,
+//! and `user32.dll` bindings to validate ABI struct layouts, RAII cleanup, `!ntlm` SSPI
+//! credential acquisition, and per-user environment probing on genuine Windows runners.
 
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -12,10 +12,11 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use pacgate_core::setup::{EnvEntry, EnvValueKind, UserEnvStore};
 use pacgate_core::traits::{AuthPackage, CnameResolver, KerberosAuth, PacResolver, PolicyStore};
 use pacgate_win32::{
     WinDnsCnameResolver, WinHklmPolicyStore, WinHttpPacResolver, WinSspiKerberosAuth,
-    install_ctrl_handler,
+    WinUserEnvStore, install_ctrl_handler,
 };
 
 #[test]
@@ -75,4 +76,53 @@ fn hklm_policy_store_returns_none_when_key_absent() {
 fn console_ctrl_handler_registers_cleanly() {
     let flag = Arc::new(AtomicBool::new(false));
     install_ctrl_handler(flag).expect("SetConsoleCtrlHandler should succeed");
+}
+
+#[test]
+fn user_env_store_probes_ipv6_reads_hkcu_roundtrips_and_broadcasts() {
+    let store = WinUserEnvStore::new();
+    let _ipv6_disabled = store
+        .is_host_ipv6_disabled()
+        .expect("read-only DisabledComponents probe should succeed");
+    let _path_entry = store
+        .get_var("Path")
+        .expect("read-only HKCU\\Environment\\Path query should succeed");
+    let missing = store
+        .get_var("__PACGATE_SMOKE_ABSENT_VAR__")
+        .expect("missing HKCU\\Environment variable should return Ok(None)");
+    assert!(missing.is_none());
+
+    // Round-trip both REG_SZ and REG_EXPAND_SZ on an isolated ephemeral test key with RAII cleanup.
+    let tmp_var = format!("__PACGATE_SMOKE_VAR_{}__", std::process::id());
+    struct Cleanup<'a>(&'a WinUserEnvStore, String);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.delete_var(&self.1);
+        }
+    }
+    let _guard = Cleanup(&store, tmp_var.clone());
+
+    let sz = EnvEntry {
+        value: "http://127.0.0.1:3128".to_owned(),
+        kind: EnvValueKind::Sz,
+    };
+    store.set_var(&tmp_var, &sz).expect("set REG_SZ");
+    assert_eq!(store.get_var(&tmp_var).expect("get REG_SZ"), Some(sz));
+
+    let expand = EnvEntry {
+        value: r"%LOCALAPPDATA%\Programs\pacgate".to_owned(),
+        kind: EnvValueKind::ExpandSz,
+    };
+    store.set_var(&tmp_var, &expand).expect("set REG_EXPAND_SZ");
+    assert_eq!(
+        store.get_var(&tmp_var).expect("get REG_EXPAND_SZ"),
+        Some(expand)
+    );
+
+    store.delete_var(&tmp_var).expect("delete ephemeral var");
+    assert_eq!(store.get_var(&tmp_var).expect("confirm deleted"), None);
+
+    store
+        .broadcast_change()
+        .expect("SendMessageTimeoutW(WM_SETTINGCHANGE) should succeed cleanly");
 }

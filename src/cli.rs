@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use pacgate_core::log::LogLevel;
 use pacgate_core::policy::CliOverrides;
 use pacgate_core::proxy_pin::parse_proxy_pin_list;
+use pacgate_core::setup::env_block::is_internal_wsl_distro;
+use pacgate_core::setup::{WslDistroTarget, WslNetworkingChoice};
 
 /// Default generic probe URLs used by `--diagnose` when no URLs are passed on the command line.
 pub const DEFAULT_DIAGNOSE_URLS: [&str; 3] = [
@@ -14,6 +16,37 @@ pub const DEFAULT_DIAGNOSE_URLS: [&str; 3] = [
     "https://ghcr.io/",
     "https://archive.ubuntu.com/",
 ];
+
+/// Options parsed for `pacgate install`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InstallCliOptions {
+    pub install_dir: Option<PathBuf>,
+    pub in_place: bool,
+    pub start_only: bool,
+    pub rollback_on_failure: bool,
+    pub no_path: bool,
+    pub no_env: bool,
+    pub no_wsl: bool,
+    pub wsl_distro: WslDistroTarget,
+    pub wsl_networking_mode: WslNetworkingChoice,
+    pub restart_wsl: bool,
+    pub no_restart_wsl: bool,
+    pub yes: bool,
+    pub dry_run: bool,
+    pub skip_diagnose: bool,
+}
+
+/// Options parsed for `pacgate uninstall`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UninstallCliOptions {
+    pub keep_binary: bool,
+    pub stop_only: bool,
+    pub no_wsl: bool,
+    pub restart_wsl: bool,
+    pub no_restart_wsl: bool,
+    pub yes: bool,
+    pub dry_run: bool,
+}
 
 /// Selected CLI execution mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +57,12 @@ pub enum RunMode {
     CheckUrl(String),
     /// Run comprehensive diagnostics across one or more target URLs.
     Diagnose(Vec<String>),
+    /// Perform self-contained per-user installation (binary, logon task, env, WSL).
+    Install(InstallCliOptions),
+    /// Revert per-user installation using `install-state.ini`.
+    Uninstall(UninstallCliOptions),
+    /// Inspect health of installed binary, Scheduled Task, listener, User env, and WSL.
+    Status,
     /// Print version string and exit.
     Version,
     /// Print usage text and exit.
@@ -47,10 +86,13 @@ pub fn usage_text() -> &'static str {
 \n\
 USAGE:\n\
     pacgate [OPTIONS]\n\
+    pacgate install [INSTALL_OPTIONS]\n\
+    pacgate uninstall [UNINSTALL_OPTIONS]\n\
+    pacgate status [-p, --port <1..65535>]\n\
     pacgate --check-url <URL> [OPTIONS]\n\
     pacgate --diagnose [URL...] [OPTIONS]\n\
 \n\
-OPTIONS:\n\
+PROXY & DIAGNOSTIC OPTIONS:\n\
     -p, --port <1..65535>           Loopback TCP port on 127.0.0.1 (default: 3128)\n\
         --allowed-proxies <LIST>    Optional comma/semicolon-separated upstream proxy pins\n\
                                     (DNS suffixes like .corp.example and/or IP/CIDR entries;\n\
@@ -65,6 +107,34 @@ OPTIONS:\n\
         --check-url <URL>           Evaluate PAC, CNAME, and proxy pinning for one URL\n\
         --diagnose [URL...]         Inspect HKLM policy, WinHTTP IE config, PAC, CNAME, and\n\
                                     Kerberos SSPI (Negotiate !ntlm + raw Kerberos)\n\
+\n\
+INSTALL OPTIONS (`pacgate install`):\n\
+        --install-dir <DIR>         Target directory (default: %LOCALAPPDATA%\\Programs\\pacgate)\n\
+        --in-place                  Register current executable without copying\n\
+        --start-only                Start an existing stopped logon task and exit\n\
+        --rollback-on-failure       Restore prior managed state if a migration/upgrade fails\n\
+    -p, --port <1..65535>           Loopback proxy port (subject to HKLM GPO locks)\n\
+        --no-path                   Do not add install directory to Windows User PATH\n\
+        --no-env                    Do not set HKCU\\Environment proxy variables\n\
+        --no-wsl                    Do not update .wslconfig or WSL2 Linux distros\n\
+        --wsl-distro <NAME|all>     Target WSL distro or 'all' (default: default user distro)\n\
+        --wsl-networking-mode <M>   auto | consomme | mirrored | keep (default: auto)\n\
+        --restart-wsl               Run 'wsl --shutdown' after updating WSL config\n\
+        --no-restart-wsl            Do not prompt or run 'wsl --shutdown'\n\
+    -y, --yes                       Non-interactive mode (no prompts)\n\
+        --dry-run                   Print planned actions without making changes\n\
+        --skip-diagnose             Skip post-install PAC/Kerberos diagnostics\n\
+\n\
+UNINSTALL OPTIONS (`pacgate uninstall`):\n\
+        --keep-binary               Revert config and task without deleting pacgate.exe\n\
+        --stop-only                 Stop running pacgate task/daemon and exit\n\
+        --no-wsl                    Leave .wslconfig and WSL2 distros untouched\n\
+        --restart-wsl               Run 'wsl --shutdown' after reverting WSL config\n\
+        --no-restart-wsl            Do not prompt or run 'wsl --shutdown'\n\
+    -y, --yes                       Non-interactive mode (no prompts)\n\
+        --dry-run                   Print planned uninstall actions without making changes\n\
+\n\
+GENERAL:\n\
     -V, --version                   Print version and platform\n\
     -h, --help                      Print this help message\n"
 }
@@ -76,6 +146,15 @@ where
     S: AsRef<str>,
 {
     let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    if let Some(first) = items.first().map(String::as_str) {
+        match first {
+            "install" => return parse_install_args(items.get(1..).unwrap_or(&[])),
+            "uninstall" => return parse_uninstall_args(items.get(1..).unwrap_or(&[])),
+            "status" => return parse_status_args(items.get(1..).unwrap_or(&[])),
+            _ => {}
+        }
+    }
+
     let mut mode = RunMode::Serve;
     let mut overrides = CliOverrides::default();
     let mut log_file: Option<PathBuf> = None;
@@ -125,13 +204,7 @@ where
         }
 
         if let Some(val) = take_option_value(&items, &mut i, "-p", "--port")? {
-            let port = val
-                .parse::<u16>()
-                .map_err(|_| format!("invalid --port value '{val}' (expected 1..=65535)"))?;
-            if port == 0 {
-                return Err("invalid --port value '0' (expected 1..=65535)".to_owned());
-            }
-            overrides.listen_port = Some(port);
+            overrides.listen_port = Some(parse_port_value(&val)?);
             continue;
         }
 
@@ -200,6 +273,254 @@ where
     })
 }
 
+fn parse_install_args(items: &[String]) -> Result<ParsedCli, String> {
+    let mut opts = InstallCliOptions::default();
+    let mut overrides = CliOverrides::default();
+    let mut i = 0usize;
+
+    while i < items.len() {
+        let Some(arg) = items.get(i) else {
+            break;
+        };
+
+        if arg == "-h" || arg == "--help" {
+            return Ok(simple_parsed(RunMode::Help));
+        }
+        if arg == "-V" || arg == "--version" {
+            return Ok(simple_parsed(RunMode::Version));
+        }
+        if arg == "--in-place" {
+            opts.in_place = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--start-only" {
+            opts.start_only = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--rollback-on-failure" {
+            opts.rollback_on_failure = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--no-path" {
+            opts.no_path = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--no-env" {
+            opts.no_env = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--no-wsl" {
+            opts.no_wsl = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--restart-wsl" {
+            opts.restart_wsl = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--no-restart-wsl" {
+            opts.no_restart_wsl = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "-y" || arg == "--yes" {
+            opts.yes = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--dry-run" {
+            opts.dry_run = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--skip-diagnose" {
+            opts.skip_diagnose = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+
+        if let Some(val) = take_option_value(items, &mut i, "-p", "--port")? {
+            overrides.listen_port = Some(parse_port_value(&val)?);
+            continue;
+        }
+
+        if let Some(val) = take_option_value(items, &mut i, "", "--install-dir")? {
+            if val.trim().is_empty() {
+                return Err("--install-dir must not be empty".to_owned());
+            }
+            opts.install_dir = Some(PathBuf::from(val));
+            continue;
+        }
+
+        if let Some(val) = take_option_value(items, &mut i, "", "--wsl-distro")? {
+            let target = WslDistroTarget::parse(&val).map_err(|e| e.to_string())?;
+            if let WslDistroTarget::Named(ref name) = target
+                && is_internal_wsl_distro(name)
+            {
+                return Err(format!(
+                    "invalid --wsl-distro '{name}': internal runtime distribution cannot be modified"
+                ));
+            }
+            opts.wsl_distro = target;
+            continue;
+        }
+
+        if let Some(val) = take_option_value(items, &mut i, "", "--wsl-networking-mode")? {
+            opts.wsl_networking_mode =
+                WslNetworkingChoice::parse(&val).map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        return Err(format!(
+            "unknown 'install' argument '{arg}' (use --help for usage)"
+        ));
+    }
+
+    if opts.in_place && opts.install_dir.is_some() {
+        return Err("--in-place cannot be combined with --install-dir".to_owned());
+    }
+    if opts.restart_wsl && opts.no_restart_wsl {
+        return Err("--restart-wsl cannot be combined with --no-restart-wsl".to_owned());
+    }
+
+    Ok(ParsedCli {
+        mode: RunMode::Install(opts),
+        overrides,
+        log_file: None,
+        disable_log_file: false,
+        log_stderr: false,
+    })
+}
+
+fn parse_uninstall_args(items: &[String]) -> Result<ParsedCli, String> {
+    let mut opts = UninstallCliOptions::default();
+    let mut i = 0usize;
+
+    while i < items.len() {
+        let Some(arg) = items.get(i) else {
+            break;
+        };
+
+        if arg == "-h" || arg == "--help" {
+            return Ok(simple_parsed(RunMode::Help));
+        }
+        if arg == "-V" || arg == "--version" {
+            return Ok(simple_parsed(RunMode::Version));
+        }
+        if arg == "--keep-binary" {
+            opts.keep_binary = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--stop-only" {
+            opts.stop_only = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--no-wsl" {
+            opts.no_wsl = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--restart-wsl" {
+            opts.restart_wsl = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--no-restart-wsl" {
+            opts.no_restart_wsl = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "-y" || arg == "--yes" {
+            opts.yes = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--dry-run" {
+            opts.dry_run = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+
+        return Err(format!(
+            "unknown 'uninstall' argument '{arg}' (use --help for usage)"
+        ));
+    }
+
+    if opts.restart_wsl && opts.no_restart_wsl {
+        return Err("--restart-wsl cannot be combined with --no-restart-wsl".to_owned());
+    }
+
+    Ok(ParsedCli {
+        mode: RunMode::Uninstall(opts),
+        overrides: CliOverrides::default(),
+        log_file: None,
+        disable_log_file: false,
+        log_stderr: false,
+    })
+}
+
+fn parse_status_args(items: &[String]) -> Result<ParsedCli, String> {
+    let mut overrides = CliOverrides::default();
+    let mut i = 0usize;
+
+    while i < items.len() {
+        let Some(arg) = items.get(i) else {
+            break;
+        };
+
+        if arg == "-h" || arg == "--help" {
+            return Ok(simple_parsed(RunMode::Help));
+        }
+        if arg == "-V" || arg == "--version" {
+            return Ok(simple_parsed(RunMode::Version));
+        }
+        if let Some(val) = take_option_value(items, &mut i, "-p", "--port")? {
+            overrides.listen_port = Some(parse_port_value(&val)?);
+            continue;
+        }
+
+        return Err(format!(
+            "unknown 'status' argument '{arg}' (use --help for usage)"
+        ));
+    }
+
+    Ok(ParsedCli {
+        mode: RunMode::Status,
+        overrides,
+        log_file: None,
+        disable_log_file: false,
+        log_stderr: false,
+    })
+}
+
+fn simple_parsed(mode: RunMode) -> ParsedCli {
+    ParsedCli {
+        mode,
+        overrides: CliOverrides::default(),
+        log_file: None,
+        disable_log_file: false,
+        log_stderr: false,
+    }
+}
+
+fn parse_port_value(val: &str) -> Result<u16, String> {
+    let port = val
+        .parse::<u16>()
+        .map_err(|_| format!("invalid --port value '{val}' (expected 1..=65535)"))?;
+    if port == 0 {
+        return Err("invalid --port value '0' (expected 1..=65535)".to_owned());
+    }
+    Ok(port)
+}
+
 fn take_option_value(
     items: &[String],
     index: &mut usize,
@@ -244,9 +565,14 @@ fn validate_probe_url(raw: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use pacgate_core::log::LogLevel;
+    use std::path::PathBuf;
 
-    use super::{DEFAULT_DIAGNOSE_URLS, RunMode, parse_args};
+    use pacgate_core::log::LogLevel;
+    use pacgate_core::setup::{WslDistroTarget, WslNetworkingChoice};
+
+    use super::{
+        DEFAULT_DIAGNOSE_URLS, InstallCliOptions, RunMode, UninstallCliOptions, parse_args,
+    };
 
     #[test]
     fn parses_defaults_and_serve_flags() {
@@ -312,5 +638,109 @@ mod tests {
         assert!(parse_args(["--unknown"]).is_err());
         assert!(parse_args(["--check-url", "ftp://example.com"]).is_err());
         assert!(parse_args(["--check-url", "https://a.test/", "--diagnose"]).is_err());
+    }
+
+    #[test]
+    fn parses_install_uninstall_and_status_subcommands() {
+        let inst = parse_args([
+            "install",
+            "--install-dir",
+            r"C:\Users\dev\Applications",
+            "--port",
+            "3129",
+            "--no-path",
+            "--wsl-distro",
+            "Ubuntu-26.04",
+            "--wsl-networking-mode=consomme",
+            "--no-restart-wsl",
+            "--yes",
+            "--dry-run",
+            "--skip-diagnose",
+        ])
+        .expect("install");
+        assert_eq!(inst.overrides.listen_port, Some(3129));
+        assert_eq!(
+            inst.mode,
+            RunMode::Install(InstallCliOptions {
+                install_dir: Some(PathBuf::from(r"C:\Users\dev\Applications")),
+                in_place: false,
+                start_only: false,
+                rollback_on_failure: false,
+                no_path: true,
+                no_env: false,
+                no_wsl: false,
+                wsl_distro: WslDistroTarget::Named("Ubuntu-26.04".to_owned()),
+                wsl_networking_mode: WslNetworkingChoice::Consomme,
+                restart_wsl: false,
+                no_restart_wsl: true,
+                yes: true,
+                dry_run: true,
+                skip_diagnose: true,
+            })
+        );
+
+        let start_only = parse_args(["install", "--start-only", "--yes"]).expect("start-only");
+        assert_eq!(
+            start_only.mode,
+            RunMode::Install(InstallCliOptions {
+                start_only: true,
+                yes: true,
+                ..InstallCliOptions::default()
+            })
+        );
+
+        let msi_install = parse_args([
+            "install",
+            "--in-place",
+            "--rollback-on-failure",
+            "--yes",
+            "--no-restart-wsl",
+            "--skip-diagnose",
+        ])
+        .expect("msi install");
+        assert_eq!(
+            msi_install.mode,
+            RunMode::Install(InstallCliOptions {
+                in_place: true,
+                rollback_on_failure: true,
+                yes: true,
+                no_restart_wsl: true,
+                skip_diagnose: true,
+                ..InstallCliOptions::default()
+            })
+        );
+
+        let uninst = parse_args([
+            "uninstall",
+            "--keep-binary",
+            "--no-restart-wsl",
+            "-y",
+            "--dry-run",
+        ])
+        .expect("uninstall");
+        assert_eq!(
+            uninst.mode,
+            RunMode::Uninstall(UninstallCliOptions {
+                keep_binary: true,
+                stop_only: false,
+                no_wsl: false,
+                restart_wsl: false,
+                no_restart_wsl: true,
+                yes: true,
+                dry_run: true,
+            })
+        );
+
+        let st = parse_args(["status", "-p", "8118"]).expect("status");
+        assert_eq!(st.mode, RunMode::Status);
+        assert_eq!(st.overrides.listen_port, Some(8118));
+
+        // Conflicting and unsafe options are rejected cleanly.
+        assert!(parse_args(["install", "--in-place", "--install-dir", r"C:\a"]).is_err());
+        assert!(parse_args(["install", "--restart-wsl", "--no-restart-wsl"]).is_err());
+        assert!(parse_args(["install", "--wsl-distro", "docker-desktop"]).is_err());
+        assert!(parse_args(["install", "--allow-direct-off-vpn"]).is_err());
+        assert!(parse_args(["uninstall", "--restart-wsl", "--no-restart-wsl"]).is_err());
+        assert!(parse_args(["status", "--unknown"]).is_err());
     }
 }

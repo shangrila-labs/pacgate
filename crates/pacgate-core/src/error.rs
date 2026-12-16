@@ -12,6 +12,7 @@ pub enum PacgateError {
     Pac(PacError),
     Dns(DnsError),
     Auth(AuthError),
+    Setup(SetupError),
     Io(std::io::Error),
 }
 
@@ -23,6 +24,7 @@ impl fmt::Display for PacgateError {
             Self::Pac(err) => write!(f, "pac resolution error: {err}"),
             Self::Dns(err) => write!(f, "dns canonicalization error: {err}"),
             Self::Auth(err) => write!(f, "kerberos auth error: {err}"),
+            Self::Setup(err) => write!(f, "setup error: {err}"),
             Self::Io(err) => write!(f, "i/o error: {err}"),
         }
     }
@@ -36,6 +38,7 @@ impl std::error::Error for PacgateError {
             Self::Pac(err) => Some(err),
             Self::Dns(err) => Some(err),
             Self::Auth(err) => Some(err),
+            Self::Setup(err) => Some(err),
             Self::Io(err) => Some(err),
         }
     }
@@ -68,6 +71,12 @@ impl From<DnsError> for PacgateError {
 impl From<AuthError> for PacgateError {
     fn from(value: AuthError) -> Self {
         Self::Auth(value)
+    }
+}
+
+impl From<SetupError> for PacgateError {
+    fn from(value: SetupError) -> Self {
+        Self::Setup(value)
     }
 }
 
@@ -298,9 +307,55 @@ impl fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
+/// Self-contained installer, uninstaller, and status-check errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupError {
+    InvalidInstallDir(String),
+    InvalidExecutablePath(String),
+    InvalidDistroName(String),
+    InvalidPort(u16),
+    InvalidNetworkingMode(String),
+    ManifestCorrupt(String),
+    ManagedBlockCorrupt(String),
+    EnvStoreFailure(String),
+    TaskSchedulerFailure(String),
+    WslFailure(String),
+    BinaryInUse(String),
+    PortInUse(u16),
+    Io(String),
+}
+
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInstallDir(msg) => write!(f, "invalid install directory: {msg}"),
+            Self::InvalidExecutablePath(msg) => write!(f, "invalid executable path: {msg}"),
+            Self::InvalidDistroName(name) => write!(f, "invalid WSL distro name '{name}'"),
+            Self::InvalidPort(port) => write!(f, "invalid proxy port {port} (expected 1..=65535)"),
+            Self::InvalidNetworkingMode(mode) => write!(
+                f,
+                "invalid --wsl-networking-mode '{mode}' (expected auto, consomme, mirrored, or keep)"
+            ),
+            Self::ManifestCorrupt(msg) => write!(f, "corrupt install manifest: {msg}"),
+            Self::ManagedBlockCorrupt(msg) => write!(f, "corrupt managed config block: {msg}"),
+            Self::EnvStoreFailure(msg) => write!(f, "user environment store failure: {msg}"),
+            Self::TaskSchedulerFailure(msg) => write!(f, "task scheduler failure: {msg}"),
+            Self::WslFailure(msg) => write!(f, "WSL configuration failure: {msg}"),
+            Self::BinaryInUse(msg) => write!(f, "target binary is currently in use: {msg}"),
+            Self::PortInUse(port) => write!(
+                f,
+                "127.0.0.1:{port} is already in use by another process; stop that process or choose another port with --port <N>"
+            ),
+            Self::Io(msg) => write!(f, "setup I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SetupError {}
+
 #[cfg(test)]
 mod tests {
-    use super::{AuthError, DnsError, PacError, PacgateError, ParseError, PolicyError};
+    use super::{AuthError, DnsError, PacError, PacgateError, ParseError, PolicyError, SetupError};
 
     fn assert_error_bounds<E: std::error::Error + Send + Sync + 'static>() {}
 
@@ -312,6 +367,7 @@ mod tests {
         assert_error_bounds::<PacError>();
         assert_error_bounds::<DnsError>();
         assert_error_bounds::<AuthError>();
+        assert_error_bounds::<SetupError>();
     }
 
     #[test]
