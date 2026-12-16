@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.2.0](https://github.com/shangrila-labs/pacgate/compare/pacgate-v0.1.1...pacgate-v0.2.0) (2026-12-16)
+
+
+### Features
+
+* **cli:** add pacgate install, uninstall, and status subcommands ([70ea186](https://github.com/shangrila-labs/pacgate/commit/70ea18649a739d01de5ecd2e5bdf9b0dad264037))
+* **core:** add safe setup domain logic, config mergers, manifest, and task XML ([20f2306](https://github.com/shangrila-labs/pacgate/commit/20f2306654ee6c855149f42b4e428f508c3c9b2d))
+* **packaging:** add Windows ZIP bundle, per-user WiX v5 MSI, CI msiexec checks, and docs ([675b0f0](https://github.com/shangrila-labs/pacgate/commit/675b0f0efd843eea3fe7f49d3eca4fb0e1518112))
+* **packaging:** add Windows ZIP bundle, per-user WiX v5 MSI, live msiexec CI checks, and docs ([7ed033f](https://github.com/shangrila-labs/pacgate/commit/7ed033f1d2b470db8422993bafd9096160b480f8))
+* **win32:** add HKCU environment, IPv6 probe, and WM_SETTINGCHANGE FFI ([53838ba](https://github.com/shangrila-labs/pacgate/commit/53838baa350eafeab4eb401e1e2cdd5f792bac3d))
+
+
+### Bug Fixes
+
+* **cli:** dispatch pacgate uninstall independently of HKLM runtime policy validation ([2095ee9](https://github.com/shangrila-labs/pacgate/commit/2095ee9c138560d40a2973c9e78dd7ff6b669c36))
+* **installer:** retain pending WSL recovery state when rollback restore fails ([5a05774](https://github.com/shangrila-labs/pacgate/commit/5a0577473a90f4e787908a3422556643eb19149a))
+* **installer:** roll back host state on failed MSI migrations ([50b8070](https://github.com/shangrila-labs/pacgate/commit/50b8070c955104e138f5e3647283c299c92c207f))
+* **packaging:** guard MSI rollback/uninstall via AppSearch and fix CI exit code ([a915990](https://github.com/shangrila-labs/pacgate/commit/a91599037c8773f0e52cd2e6cfcbd656f28c7e6e))
+* **setup:** accumulate pending PATH migration directories across chained retries ([0e5e8b8](https://github.com/shangrila-labs/pacgate/commit/0e5e8b8839c98742442153dd202a663b9b801c41))
+* **setup:** checkpoint manifest before mutations, preserve env kinds, and migrate WSL ports ([83c43c6](https://github.com/shangrila-labs/pacgate/commit/83c43c6dc859ecf6b45978c5fc2e4929a9e746ea))
+* **setup:** encode Task Scheduler XML as UTF-16LE with BOM for schtasks /XML ([f513bef](https://github.com/shangrila-labs/pacgate/commit/f513befb5569a3e1d320d911814d691651ef37c7))
+* **setup:** guard port upgrades when managed WSL distros are unavailable ([2b42069](https://github.com/shangrila-labs/pacgate/commit/2b42069e850170ab103160f5a3046ab0ffee986d))
+* **setup:** namespace scheduled task per user, reject occupied ports pre-mutation, and safeguard PATH migration ([048666f](https://github.com/shangrila-labs/pacgate/commit/048666fbfc58ca3a7a10983a39f132136a2aac4f))
+* **setup:** preserve NO_PROXY REG_EXPAND_SZ during install and track all in-flight managed proxy ports ([0625910](https://github.com/shangrila-labs/pacgate/commit/06259101262ad34251a8ee3cb9159f12bb907003))
+* **setup:** preserve WSL recovery metadata when unavailable and validate --in-place executable name ([eda3871](https://github.com/shangrila-labs/pacgate/commit/eda3871f90b3b99e64961401918674a3d7a8ff74))
+* **setup:** reject shadowed APT proxies and internal named WSL distros ([07de9ff](https://github.com/shangrila-labs/pacgate/commit/07de9ff35fbbac1c3b10488c258b22e7f59c9960))
+* **setup:** replace two-step Windows backup rename with single atomic fs::rename ([c7ddadb](https://github.com/shangrila-labs/pacgate/commit/c7ddadbdf76fe0a5d76f717cd4c609d196f2c40f))
+* **setup:** retain dual-port env rollback state and preserve recovery manifest on WSL uninstall failure ([1e54533](https://github.com/shangrila-labs/pacgate/commit/1e54533d9a23a749e9dc85b5b32c0ad35acb1f54))
+* **setup:** validate active managed WSL proxy assignments and reject semicolons in install dirs ([8e053c8](https://github.com/shangrila-labs/pacgate/commit/8e053c8a66aec33aeebe035a38f79afb8d6ee170))
+* **win32,msi:** shut down cleanly on conhost exit and keep MSI upgrades transactional ([1ae2990](https://github.com/shangrila-labs/pacgate/commit/1ae29902ae0263dc238a0881f83543e79f764eab))
+* **win32:** clear thread last-error before SendMessageTimeoutW and MoveFileExW ([003bb66](https://github.com/shangrila-labs/pacgate/commit/003bb660c1b976115b3a021be98d5d270a9eacb3))
+
 ## [0.1.1](https://github.com/shangrila-labs/pacgate/compare/pacgate-v0.1.0...pacgate-v0.1.1) (2026-12-16)
 
 
