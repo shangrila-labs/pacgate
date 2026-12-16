@@ -1,6 +1,6 @@
 [package]
 name = "pacgate-secret"
-version = "0.0.0"
+version = "0.1.0"
 description = "Volatile zeroization wrappers for sensitive authentication buffers in pacgate."
 edition.workspace = true
 rust-version.workspace = true
