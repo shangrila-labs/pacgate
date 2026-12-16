@@ -292,17 +292,25 @@ awk -v proxy="$PROXY" '
 if [ -d /etc/apt/apt.conf.d ]; then
   [ -f /etc/apt/apt.conf.d/99pacgate ] || exit 1
   awk -v proxy="$PROXY" '
-    BEGIN { got_http = 0; got_https = 0 }
+    BEGIN { eff_http = ""; eff_https = "" }
     { sub(/\r$/, "") }
     /^[[:space:]]*(#|\/\/|$)/ { next }
     {
       line = $0
       sub(/^[[:space:]]+/, "", line)
       sub(/[[:space:]]+$/, "", line)
-      if (line == "Acquire::http::Proxy \"" proxy "\";")  { got_http = 1 }
-      if (line == "Acquire::https::Proxy \"" proxy "\";") { got_https = 1 }
+      low = tolower(line)
+      if (index(low, "acquire::http::proxy") == 1 && (length(low) == 20 || substr(low, 21, 1) ~ /[[:space:]="]/)) {
+        eff_http = line
+      }
+      if (index(low, "acquire::https::proxy") == 1 && (length(low) == 21 || substr(low, 22, 1) ~ /[[:space:]="]/)) {
+        eff_https = line
+      }
     }
-    END { if (!got_http || !got_https) { exit 1 } }
+    END {
+      if (tolower(eff_http) != tolower("Acquire::http::Proxy \"" proxy "\";")) { exit 1 }
+      if (tolower(eff_https) != tolower("Acquire::https::Proxy \"" proxy "\";")) { exit 1 }
+    }
   ' /etc/apt/apt.conf.d/99pacgate || exit 1
 fi
 "#
@@ -319,13 +327,18 @@ fn normalize_windows_path_entry(raw: &str) -> String {
 
 /// Appends `dir` to a semicolon-delimited Windows User `PATH` string if not already present.
 ///
-/// Returns `(updated_path, was_added)`.
+/// Returns `(updated_path, was_added)`. Rejects empty or semicolon-containing directory entries
+/// without modifying `existing`.
 #[must_use]
 pub fn merge_windows_path(existing: Option<&str>, dir: &str) -> (String, bool) {
-    let target_norm = normalize_windows_path_entry(dir);
+    let trimmed_dir = dir.trim();
     let raw = existing.unwrap_or("").trim();
+    if trimmed_dir.is_empty() || trimmed_dir.contains(';') {
+        return (raw.to_owned(), false);
+    }
+    let target_norm = normalize_windows_path_entry(trimmed_dir);
     if raw.is_empty() {
-        return (dir.trim().to_owned(), true);
+        return (trimmed_dir.to_owned(), true);
     }
 
     let entries: Vec<&str> = raw.split(';').filter(|e| !e.trim().is_empty()).collect();
@@ -340,7 +353,7 @@ pub fn merge_windows_path(existing: Option<&str>, dir: &str) -> (String, bool) {
     if !out.is_empty() {
         out.push(';');
     }
-    out.push_str(dir.trim());
+    out.push_str(trimmed_dir);
     (out, true)
 }
 
@@ -480,6 +493,11 @@ pub fn select_target_wsl_distros(
             .collect()),
         WslDistroTarget::Named(wanted) => {
             validate_wsl_distro_name(wanted)?;
+            if is_internal_wsl_distro(wanted) {
+                return Err(SetupError::InvalidDistroName(format!(
+                    "{wanted} (internal runtime distribution cannot be modified)"
+                )));
+            }
             if let Some(found) = installed
                 .iter()
                 .find(|d| d.name.eq_ignore_ascii_case(wanted))
@@ -637,6 +655,10 @@ mod tests {
         assert!(
             select_target_wsl_distros(&list, &WslDistroTarget::Named("Arch".to_owned())).is_err()
         );
+        assert!(
+            select_target_wsl_distros(&list, &WslDistroTarget::Named("docker-desktop".to_owned()))
+                .is_err()
+        );
         assert!(validate_wsl_distro_name("Ubuntu;rm -rf /").is_err());
         assert!(validate_wsl_distro_name("-flag").is_err());
         assert!(validate_wsl_distro_name("").is_err());
@@ -752,6 +774,15 @@ mod tests {
             )
             .expect("write shadowed env");
             assert!(!run_check("3128"), "shadowed proxy assignment must fail");
+
+            // 5. Valid /etc/environment + shadowed APT proxy override must FAIL.
+            std::fs::write(etc_dir.join("environment"), &valid_env).expect("restore valid env");
+            std::fs::write(
+                apt_dir.join("99pacgate"),
+                format!("{valid_apt}Acquire::http::Proxy \"http://other:8080\";\n"),
+            )
+            .expect("write shadowed apt");
+            assert!(!run_check("3128"), "shadowed APT proxy override must fail");
 
             let _ = std::fs::remove_dir_all(&tmp_root);
         }
