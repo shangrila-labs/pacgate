@@ -24,6 +24,9 @@ pub struct InstallManifest {
     pub schema: u32,
     pub installed_exe: String,
     pub port: u16,
+    /// Previous managed port retained temporarily while a port-change upgrade is in progress
+    /// so an interrupted upgrade can still revert values pointing to either port.
+    pub prev_port: Option<u16>,
     pub path_added_dir: Option<String>,
     pub env_managed: bool,
     pub orig_http_proxy: Option<String>,
@@ -43,6 +46,9 @@ impl InstallManifest {
         if self.port == 0 {
             return Err(SetupError::InvalidPort(self.port));
         }
+        if let Some(0) = self.prev_port {
+            return Err(SetupError::InvalidPort(0));
+        }
         for d in &self.configured_wsl_distros {
             validate_wsl_distro_name(d)?;
         }
@@ -52,6 +58,9 @@ impl InstallManifest {
         let _ = writeln!(out, "schema={}", self.schema);
         write_escaped_kv(&mut out, "installed_exe", &self.installed_exe)?;
         let _ = writeln!(out, "port={}", self.port);
+        if let Some(prev) = self.prev_port {
+            let _ = writeln!(out, "prev_port={prev}");
+        }
         if let Some(ref dir) = self.path_added_dir {
             write_escaped_kv(&mut out, "path_added_dir", dir)?;
         }
@@ -102,6 +111,7 @@ impl InstallManifest {
         let mut schema: Option<u32> = None;
         let mut installed_exe: Option<String> = None;
         let mut port: Option<u16> = None;
+        let mut prev_port: Option<u16> = None;
         let mut path_added_dir: Option<String> = None;
         let mut env_managed = false;
         let mut orig_http_proxy: Option<String> = None;
@@ -153,6 +163,15 @@ impl InstallManifest {
                     }
                     port = Some(p);
                 }
+                "prev_port" => {
+                    let p = val.parse::<u16>().map_err(|_| {
+                        SetupError::ManifestCorrupt(format!("invalid prev_port '{val}'"))
+                    })?;
+                    if p == 0 {
+                        return Err(SetupError::InvalidPort(0));
+                    }
+                    prev_port = Some(p);
+                }
                 "path_added_dir" => path_added_dir = Some(val),
                 "env_managed" => env_managed = parse_bool(&val, key)?,
                 "orig_http_proxy" => orig_http_proxy = Some(val),
@@ -202,6 +221,7 @@ impl InstallManifest {
             schema,
             installed_exe,
             port,
+            prev_port,
             path_added_dir,
             env_managed,
             orig_http_proxy,
@@ -284,6 +304,7 @@ impl InstallManifest {
             schema: MANIFEST_SCHEMA_VERSION,
             installed_exe: next.installed_exe.clone(),
             port: next.port,
+            prev_port: next.prev_port,
             path_added_dir,
             env_managed,
             orig_http_proxy,
@@ -383,7 +404,8 @@ mod tests {
         let m = InstallManifest {
             schema: MANIFEST_SCHEMA_VERSION,
             installed_exe: r"C:\Users\dev\AppData\Local\Programs\pacgate\pacgate.exe".to_owned(),
-            port: 3128,
+            port: 8118,
+            prev_port: Some(3128),
             path_added_dir: Some(r"C:\Users\dev\AppData\Local\Programs\pacgate".to_owned()),
             env_managed: true,
             orig_http_proxy: Some("http://%PROXY_HOST%:8080".to_owned()),
@@ -414,6 +436,7 @@ mod tests {
             schema: MANIFEST_SCHEMA_VERSION,
             installed_exe: r"C:\Users\dev\AppData\Local\Programs\pacgate\pacgate.exe".to_owned(),
             port: 3128,
+            prev_port: None,
             path_added_dir: Some(r"C:\Users\dev\AppData\Local\Programs\pacgate".to_owned()),
             env_managed: true,
             orig_http_proxy: Some("http://%CORP_PROXY%:8080".to_owned()),
@@ -439,6 +462,7 @@ mod tests {
             schema: MANIFEST_SCHEMA_VERSION,
             installed_exe: r"C:\Users\dev\AppData\Local\Programs\pacgate\pacgate.exe".to_owned(),
             port: 3129,
+            prev_port: None,
             path_added_dir: None,
             env_managed: true,
             orig_http_proxy: Some("http://127.0.0.1:3128".to_owned()),
@@ -482,6 +506,10 @@ mod tests {
         assert!(InstallManifest::parse("schema=99\ninstalled_exe=C:\\a.exe\nport=3128\n").is_err());
         assert!(InstallManifest::parse("not_a_kv_line\n").is_err());
         assert!(InstallManifest::parse("schema=1\ninstalled_exe=C:\\a.exe\nport=0\n").is_err());
+        assert!(
+            InstallManifest::parse("schema=1\ninstalled_exe=C:\\a.exe\nport=3128\nprev_port=0\n")
+                .is_err()
+        );
         assert!(
             InstallManifest::parse(
                 "schema=1\ninstalled_exe=C:\\a.exe\nport=3128\norig_http_proxy_kind=binary\n"

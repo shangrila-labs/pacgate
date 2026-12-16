@@ -374,6 +374,7 @@ where
         schema: MANIFEST_SCHEMA_VERSION,
         installed_exe: target_exe_str.to_owned(),
         port,
+        prev_port: None,
         path_added_dir: None,
         env_managed: false,
         orig_http_proxy: None,
@@ -477,9 +478,13 @@ where
             working_manifest.orig_https_proxy_kind = cur_https_entry.as_ref().map(|e| e.kind);
             working_manifest.orig_no_proxy = cur_no_proxy_entry.as_ref().map(|e| e.value.clone());
             working_manifest.orig_no_proxy_kind = cur_no_proxy_entry.as_ref().map(|e| e.kind);
+        } else if working_manifest.port != port && working_manifest.prev_port.is_none() {
+            // Retain the old port alongside the new port until every proxy variable is updated,
+            // so an interrupted upgrade can cleanly revert values pointing at either endpoint.
+            working_manifest.prev_port = Some(working_manifest.port);
         }
         working_manifest.port = port;
-        // Checkpoint original environment values, registry kinds, and new port BEFORE overwriting them.
+        // Checkpoint original environment values, registry kinds, and both ports BEFORE overwriting.
         persist_manifest(&ctx.manifest_path(), &working_manifest)?;
 
         let merged_no_proxy = merge_no_proxy(cur_no_proxy_entry.as_ref().map(|e| e.value.as_str()));
@@ -504,7 +509,17 @@ where
                 kind: EnvValueKind::Sz,
             },
         )?;
+        working_manifest.prev_port = None;
         env_changed = true;
+    } else if working_manifest.env_managed && working_manifest.port != port {
+        if working_manifest.prev_port.is_none() {
+            working_manifest.prev_port = Some(working_manifest.port);
+        }
+        let _ = writeln!(
+            out,
+            "[WARN] Port changed from {} to {port} with --no-env; HKCU\\Environment proxy variables still point to {}.",
+            working_manifest.port, working_manifest.port
+        );
     }
 
     if env_changed {
@@ -603,6 +618,9 @@ where
 
     // 6. Final manifest checkpoint confirming complete state.
     working_manifest.port = port;
+    if !working_manifest.env_managed || !opts.no_env {
+        working_manifest.prev_port = None;
+    }
     persist_manifest(&ctx.manifest_path(), &working_manifest)?;
     let _ = writeln!(
         out,
@@ -773,13 +791,18 @@ where
 
     // 2. Revert HKCU\Environment and User PATH (restoring original registry value kinds).
     let mut env_changed = false;
-    let managed_proxy_url = loopback_proxy_url(manifest.port);
+    let mut managed_proxy_urls = vec![loopback_proxy_url(manifest.port)];
+    if let Some(prev) = manifest.prev_port
+        && prev != manifest.port
+    {
+        managed_proxy_urls.push(loopback_proxy_url(prev));
+    }
 
     if manifest.env_managed {
         if revert_single_proxy_var(
             env_store,
             "HTTP_PROXY",
-            &managed_proxy_url,
+            &managed_proxy_urls,
             manifest.orig_http_proxy.as_deref(),
             manifest.orig_http_proxy_kind,
         )? {
@@ -788,7 +811,7 @@ where
         if revert_single_proxy_var(
             env_store,
             "HTTPS_PROXY",
-            &managed_proxy_url,
+            &managed_proxy_urls,
             manifest.orig_https_proxy.as_deref(),
             manifest.orig_https_proxy_kind,
         )? {
@@ -848,6 +871,7 @@ where
 
     // 3. Revert .wslconfig and configured WSL2 distros.
     let mut wsl_mutated = false;
+    let mut failed_wsl_distros: Vec<String> = Vec::new();
     if opts.no_wsl {
         let _ = writeln!(out, "[3/5] Skipping WSL2 revert (--no-wsl).");
     } else {
@@ -868,7 +892,18 @@ where
             }
         }
         if !manifest.configured_wsl_distros.is_empty() && wsl.is_available() {
+            let installed_distros = wsl.list_distros().ok();
             for distro in &manifest.configured_wsl_distros {
+                // Skip distros that were already unregistered/deleted by the user.
+                if let Some(ref list) = installed_distros
+                    && !list.iter().any(|d| d.name.eq_ignore_ascii_case(distro))
+                {
+                    let _ = writeln!(
+                        out,
+                        "      WSL distro '{distro}' is no longer installed; skipping."
+                    );
+                    continue;
+                }
                 match wsl.remove_distro_proxy(distro) {
                     Ok(()) => {
                         wsl_mutated = true;
@@ -876,18 +911,54 @@ where
                             writeln!(out, "      Removed pacgate proxy config from '{distro}'.");
                     }
                     Err(err) => {
+                        failed_wsl_distros.push(distro.clone());
                         let _ = writeln!(
                             out,
-                            "      [WARN] Could not clean WSL distro '{distro}' ({err}); continuing."
+                            "      [WARN] Could not clean WSL distro '{distro}' ({err}); retaining in recovery manifest."
                         );
                     }
                 }
             }
         }
-        let _ = writeln!(out, "[3/5] WSL2 revert complete.");
+        if failed_wsl_distros.is_empty() {
+            let _ = writeln!(out, "[3/5] WSL2 revert complete.");
+        } else {
+            let _ = writeln!(
+                out,
+                "[3/5] WSL2 revert incomplete; failed distro(s): [{}].",
+                failed_wsl_distros.join(", ")
+            );
+        }
     }
 
-    // 4. Remove install manifest and clean empty tmp folder.
+    // 4. Preserve recovery manifest for failed WSL distros so retry can finish cleanly;
+    //    only remove manifest and binary once every managed component is cleanly reverted.
+    if !failed_wsl_distros.is_empty() {
+        let remaining_manifest = InstallManifest {
+            schema: MANIFEST_SCHEMA_VERSION,
+            installed_exe: manifest.installed_exe.clone(),
+            port: manifest.port,
+            prev_port: None,
+            path_added_dir: None,
+            env_managed: false,
+            orig_http_proxy: None,
+            orig_http_proxy_kind: None,
+            orig_https_proxy: None,
+            orig_https_proxy_kind: None,
+            orig_no_proxy: None,
+            orig_no_proxy_kind: None,
+            wslconfig_managed: false,
+            wslconfig_snapshot: WslConfigSnapshot::default(),
+            configured_wsl_distros: failed_wsl_distros.clone(),
+        };
+        persist_manifest(&ctx.manifest_path(), &remaining_manifest)?;
+        return Err(SetupError::WslFailure(format!(
+            "incomplete uninstall: failed to clean WSL distro(s) [{}]; recovery manifest retained at '{}' — re-run 'pacgate uninstall' once WSL is reachable",
+            failed_wsl_distros.join(", "),
+            ctx.manifest_path().display()
+        )));
+    }
+
     let _ = fs::remove_file(ctx.manifest_path());
     let _ = fs::remove_dir(ctx.state_dir.join("tmp"));
     let _ = writeln!(
@@ -1366,14 +1437,17 @@ fn remove_installed_binary<Out: Write>(
 fn revert_single_proxy_var<E: UserEnvStore>(
     env_store: &E,
     name: &str,
-    managed_url: &str,
+    managed_urls: &[String],
     original: Option<&str>,
     original_kind: Option<EnvValueKind>,
 ) -> Result<bool, SetupError> {
     let Some(cur) = env_store.get_var(name)? else {
         return Ok(false);
     };
-    if !cur.value.eq_ignore_ascii_case(managed_url) {
+    if !managed_urls
+        .iter()
+        .any(|u| cur.value.eq_ignore_ascii_case(u))
+    {
         // User manually pointed this variable elsewhere after install; leave untouched.
         return Ok(false);
     }
@@ -2075,6 +2149,7 @@ mod tests {
 
     struct MockEnv {
         vars: Mutex<HashMap<String, EnvEntry>>,
+        fail_set_for: Mutex<Option<String>>,
         broadcasts: AtomicUsize,
         ipv6_disabled: bool,
     }
@@ -2083,6 +2158,7 @@ mod tests {
         fn new(ipv6_disabled: bool) -> Self {
             Self {
                 vars: Mutex::new(HashMap::new()),
+                fail_set_for: Mutex::new(None),
                 broadcasts: AtomicUsize::new(0),
                 ipv6_disabled,
             }
@@ -2113,6 +2189,17 @@ mod tests {
         }
 
         fn set_var(&self, name: &str, entry: &EnvEntry) -> Result<(), SetupError> {
+            if self
+                .fail_set_for
+                .lock()
+                .expect("lock")
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(name))
+            {
+                return Err(SetupError::EnvStoreFailure(format!(
+                    "injected set_var failure for '{name}'"
+                )));
+            }
             self.vars
                 .lock()
                 .expect("lock")
@@ -2192,6 +2279,7 @@ mod tests {
         distros: Vec<WslDistroInfo>,
         configured_ports: Mutex<HashMap<String, u16>>,
         fail_apply_for: Mutex<Option<String>>,
+        fail_remove_for: Mutex<Option<String>>,
         shutdowns: AtomicUsize,
     }
 
@@ -2213,6 +2301,7 @@ mod tests {
                 ],
                 configured_ports: Mutex::new(HashMap::new()),
                 fail_apply_for: Mutex::new(None),
+                fail_remove_for: Mutex::new(None),
                 shutdowns: AtomicUsize::new(0),
             }
         }
@@ -2247,6 +2336,17 @@ mod tests {
         }
 
         fn remove_distro_proxy(&self, distro: &str) -> Result<(), SetupError> {
+            if self
+                .fail_remove_for
+                .lock()
+                .expect("lock")
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(distro))
+            {
+                return Err(SetupError::WslFailure(format!(
+                    "injected remove failure for '{distro}'"
+                )));
+            }
             self.configured_ports.lock().expect("lock").remove(distro);
             Ok(())
         }
@@ -3012,6 +3112,7 @@ mod tests {
             ],
             configured_ports: Mutex::new(HashMap::new()),
             fail_apply_for: Mutex::new(None),
+            fail_remove_for: Mutex::new(None),
             shutdowns: AtomicUsize::new(0),
         };
         let probe = MockProbe(listening);
@@ -3122,5 +3223,205 @@ mod tests {
             .expect("status after migration"),
             ExitCode::SUCCESS
         );
+    }
+
+    #[test]
+    fn interrupted_port_upgrade_in_env_retains_both_ports_for_clean_uninstall() {
+        let tmp = TempTestDir::new("dualport");
+        let ctx = make_ctx(&tmp.0);
+        let env = MockEnv::new(false);
+        env.seed(
+            "HTTPS_PROXY",
+            "http://%OLD_HTTPS%:8080",
+            EnvValueKind::ExpandSz,
+        );
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl {
+            available: false,
+            ..MockWsl::with_ubuntu()
+        };
+        let probe = MockProbe(listening);
+
+        let opts = InstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let resolved_3128 = resolve_policy(None, CliOverrides::default()).expect("3128");
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        assert_eq!(
+            run_install(
+                &opts,
+                &resolved_3128,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("initial 3128"),
+            ExitCode::SUCCESS
+        );
+
+        // Inject failure on HTTPS_PROXY during port upgrade 3128 -> 8118 so HTTP_PROXY is 8118
+        // while HTTPS_PROXY remains 3128.
+        *env.fail_set_for.lock().expect("lock") = Some("HTTPS_PROXY".to_owned());
+        let resolved_8118 = resolve_policy(
+            None,
+            CliOverrides {
+                listen_port: Some(8118),
+                ..CliOverrides::default()
+            },
+        )
+        .expect("8118");
+        let err = run_install(
+            &opts,
+            &resolved_8118,
+            "test-os",
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &DummyPac,
+            DummyDns,
+            &DummyAuth,
+            &mut stdin,
+            &mut out,
+        )
+        .expect_err("injected HTTPS_PROXY failure");
+        assert!(matches!(err, SetupError::EnvStoreFailure(_)));
+        assert_eq!(
+            env.get("HTTP_PROXY").expect("HTTP_PROXY").value,
+            "http://127.0.0.1:8118"
+        );
+        assert_eq!(
+            env.get("HTTPS_PROXY").expect("HTTPS_PROXY").value,
+            "http://127.0.0.1:3128"
+        );
+
+        // Clear fault and uninstall: BOTH 8118 and 3128 values must be reverted cleanly!
+        *env.fail_set_for.lock().expect("lock") = None;
+        let uninst = UninstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            ..UninstallCliOptions::default()
+        };
+        assert_eq!(
+            run_uninstall(
+                &uninst,
+                &resolved_8118,
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("uninstall interrupted upgrade"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(env.get("HTTP_PROXY"), None);
+        let restored_https = env.get("HTTPS_PROXY").expect("HTTPS_PROXY restored");
+        assert_eq!(restored_https.value, "http://%OLD_HTTPS%:8080");
+        assert_eq!(restored_https.kind, EnvValueKind::ExpandSz);
+    }
+
+    #[test]
+    fn failed_wsl_cleanup_on_uninstall_preserves_manifest_and_succeeds_on_retry() {
+        let tmp = TempTestDir::new("wslcleanfail");
+        let ctx = make_ctx(&tmp.0);
+        let env = MockEnv::new(true);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl {
+            available: true,
+            distros: vec![
+                WslDistroInfo {
+                    name: "Ubuntu-26.04".to_owned(),
+                    is_default: true,
+                    version: 2,
+                },
+                WslDistroInfo {
+                    name: "Debian".to_owned(),
+                    is_default: false,
+                    version: 2,
+                },
+            ],
+            configured_ports: Mutex::new(HashMap::new()),
+            fail_apply_for: Mutex::new(None),
+            fail_remove_for: Mutex::new(None),
+            shutdowns: AtomicUsize::new(0),
+        };
+        let probe = MockProbe(listening);
+
+        let resolved = resolve_policy(None, CliOverrides::default()).expect("policy");
+        let opts = InstallCliOptions {
+            wsl_distro: WslDistroTarget::All,
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        assert_eq!(
+            run_install(
+                &opts, &resolved, "test-os", &ctx, &env, &sched, &wsl, &probe, &DummyPac, DummyDns,
+                &DummyAuth, &mut stdin, &mut out,
+            )
+            .expect("install"),
+            ExitCode::SUCCESS
+        );
+
+        // Inject failure removing Debian proxy config on uninstall.
+        *wsl.fail_remove_for.lock().expect("lock") = Some("Debian".to_owned());
+        let uninst = UninstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            ..UninstallCliOptions::default()
+        };
+        let err = run_uninstall(
+            &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+        )
+        .expect_err("failed WSL cleanup must return error and preserve manifest");
+        assert!(matches!(err, SetupError::WslFailure(_)));
+        assert!(ctx.manifest_path().is_file());
+        assert!(
+            !wsl.configured_ports
+                .lock()
+                .expect("lock")
+                .contains_key("Ubuntu-26.04")
+        );
+        assert!(
+            wsl.configured_ports
+                .lock()
+                .expect("lock")
+                .contains_key("Debian")
+        );
+        assert_eq!(env.get("HTTP_PROXY"), None);
+
+        // Clear fault and retry uninstall: Debian is cleaned, manifest & binary removed!
+        *wsl.fail_remove_for.lock().expect("lock") = None;
+        assert_eq!(
+            run_uninstall(
+                &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+            )
+            .expect("retry uninstall"),
+            ExitCode::SUCCESS
+        );
+        assert!(wsl.configured_ports.lock().expect("lock").is_empty());
+        assert!(!ctx.manifest_path().is_file());
+        assert!(!ctx.default_install_dir.join("pacgate.exe").exists());
     }
 }
