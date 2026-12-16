@@ -1912,10 +1912,21 @@ mod platform {
         is_internal_wsl_distro, parse_wsl_list_verbose, validate_wsl_distro_name, wsl_apply_script,
         wsl_check_script, wsl_remove_script,
     };
-    use pacgate_core::setup::task_xml::validate_windows_install_dir;
+    use pacgate_core::setup::task_xml::{encode_task_xml_utf16le, validate_windows_install_dir};
     use pacgate_core::setup::{TaskScheduler, TaskState, WslController, WslDistroInfo};
 
     use super::{decode_wsl_output, next_temp_nonce, parse_schtasks_query_csv};
+
+    fn format_schtasks_output(output: &std::process::Output) -> String {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        match (stderr.is_empty(), stdout.is_empty()) {
+            (false, true) => stderr,
+            (true, false) => stdout,
+            (false, false) => format!("{stderr} | {stdout}"),
+            (true, true) => String::new(),
+        }
+    }
 
     /// Resolves `%SystemRoot%\System32\<exe>` strictly (never relying on `PATH` search order).
     fn system32_exe(binary: &str) -> PathBuf {
@@ -1989,7 +2000,8 @@ mod platform {
             let _guard = TempXmlGuard {
                 path: xml_path.clone(),
             };
-            f.write_all(xml.as_bytes()).map_err(|e| {
+            let xml_utf16 = encode_task_xml_utf16le(xml);
+            f.write_all(&xml_utf16).map_err(|e| {
                 SetupError::TaskSchedulerFailure(format!("failed to write temp XML: {e}"))
             })?;
             drop(f);
@@ -2009,11 +2021,10 @@ mod platform {
                 })?;
 
             if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(SetupError::TaskSchedulerFailure(format!(
                     "schtasks /Create failed (exit {:?}): {}",
                     output.status.code(),
-                    stderr.trim()
+                    format_schtasks_output(&output)
                 )));
             }
             Ok(())
@@ -2029,11 +2040,10 @@ mod platform {
                     ))
                 })?;
             if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(SetupError::TaskSchedulerFailure(format!(
                     "schtasks /Run failed (exit {:?}): {}",
                     output.status.code(),
-                    stderr.trim()
+                    format_schtasks_output(&output)
                 )));
             }
             Ok(())

@@ -98,7 +98,7 @@ pub fn render_scheduled_task_xml(
     let args_xml = xml_escape(&args_plain);
 
     Ok(format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+        r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>pacgate local Windows PAC + Kerberos SSPI forward proxy</Description>
@@ -146,6 +146,19 @@ pub fn render_scheduled_task_xml(
     ))
 }
 
+/// Encodes Task Scheduler XML as UTF-16LE with BOM (`0xFF 0xFE`), the native encoding required by
+/// `schtasks.exe /Create /XML` on Windows (avoiding UTF-8 rejection and ANSI codepage loss on
+/// accented user profiles).
+#[must_use]
+pub fn encode_task_xml_utf16le(xml: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + xml.len().saturating_mul(2));
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in xml.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
 fn has_windows_drive_prefix(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.first().is_some_and(u8::is_ascii_alphabetic)
@@ -171,7 +184,8 @@ fn xml_escape(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        render_scheduled_task_xml, validate_windows_exe_path, validate_windows_install_dir,
+        encode_task_xml_utf16le, render_scheduled_task_xml, validate_windows_exe_path,
+        validate_windows_install_dir,
     };
 
     #[test]
@@ -200,6 +214,7 @@ mod tests {
             3128,
         )
         .expect("default task xml");
+        assert!(xml_default.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#));
         assert!(xml_default.contains("<UserId>CORP\\alice&amp;bob</UserId>"));
         assert!(xml_default.contains("<RunLevel>LeastPrivilege</RunLevel>"));
         assert!(xml_default.contains("<LogonType>InteractiveToken</LogonType>"));
@@ -217,5 +232,25 @@ mod tests {
         .expect("custom port xml");
         assert!(xml_custom.contains("--port 8118</Arguments>"));
         assert!(render_scheduled_task_xml(r"CORP\alice", r"C:\pacgate.exe", 0).is_err());
+    }
+
+    #[test]
+    fn encodes_task_xml_as_utf16le_with_bom_preserving_non_ascii_paths() {
+        let xml = render_scheduled_task_xml(
+            r"CORP\Élodie",
+            r"C:\Users\Élodie\AppData\Local\Programs\pacgate\pacgate.exe",
+            3128,
+        )
+        .expect("accented task xml");
+        let encoded = encode_task_xml_utf16le(&xml);
+        assert!(encoded.starts_with(&[0xFF, 0xFE]));
+        let body = encoded.get(2..).expect("bom prefix");
+        assert_eq!(body.len() % 2, 0);
+        let units: Vec<u16> = body
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let decoded = String::from_utf16(&units).expect("valid utf-16le");
+        assert_eq!(decoded, xml);
     }
 }

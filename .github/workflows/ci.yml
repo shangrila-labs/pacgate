@@ -106,6 +106,16 @@ jobs:
           & "$bundleDir\uninstall.cmd" --dry-run
           if ($LASTEXITCODE -ne 0) { throw "uninstall.cmd --dry-run failed with $LASTEXITCODE" }
 
+          # Live ZIP install -> status -> uninstall round-trip from a path containing spaces.
+          & "$bundleDir\install.cmd" --yes --no-restart-wsl --skip-diagnose
+          if ($LASTEXITCODE -ne 0) { throw "live install.cmd failed with $LASTEXITCODE" }
+          $zipInstalledExe = Join-Path $env:LOCALAPPDATA "Programs\pacgate\pacgate.exe"
+          & $zipInstalledExe status
+          if ($LASTEXITCODE -ne 0) { throw "pacgate status failed after live install.cmd ($LASTEXITCODE)" }
+          & "$bundleDir\uninstall.cmd" --yes --no-restart-wsl
+          if ($LASTEXITCODE -ne 0) { throw "live uninstall.cmd failed with $LASTEXITCODE" }
+          if (Test-Path $zipInstalledExe) { throw "Binary remained after live uninstall.cmd: $zipInstalledExe" }
+
           # Tampering pacgate.exe must fail closed inside install.cmd and uninstall.cmd.
           Add-Content -Path "$bundleDir\pacgate.exe" -Value "tampered" -NoNewline
           & "$bundleDir\install.cmd" --dry-run
