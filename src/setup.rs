@@ -891,33 +891,47 @@ where
                 }
             }
         }
-        if !manifest.configured_wsl_distros.is_empty() && wsl.is_available() {
-            let installed_distros = wsl.list_distros().ok();
-            for distro in &manifest.configured_wsl_distros {
-                // Skip distros that were already unregistered/deleted by the user.
-                if let Some(ref list) = installed_distros
-                    && !list.iter().any(|d| d.name.eq_ignore_ascii_case(distro))
-                {
-                    let _ = writeln!(
-                        out,
-                        "      WSL distro '{distro}' is no longer installed; skipping."
-                    );
-                    continue;
-                }
-                match wsl.remove_distro_proxy(distro) {
-                    Ok(()) => {
-                        wsl_mutated = true;
-                        let _ =
-                            writeln!(out, "      Removed pacgate proxy config from '{distro}'.");
-                    }
-                    Err(err) => {
-                        failed_wsl_distros.push(distro.clone());
+        if !manifest.configured_wsl_distros.is_empty() {
+            if wsl.is_available() {
+                let installed_distros = wsl.list_distros().ok();
+                for distro in &manifest.configured_wsl_distros {
+                    // Skip distros that were already unregistered/deleted by the user.
+                    if let Some(ref list) = installed_distros
+                        && !list.iter().any(|d| d.name.eq_ignore_ascii_case(distro))
+                    {
                         let _ = writeln!(
                             out,
-                            "      [WARN] Could not clean WSL distro '{distro}' ({err}); retaining in recovery manifest."
+                            "      WSL distro '{distro}' is no longer installed; skipping."
                         );
+                        continue;
+                    }
+                    match wsl.remove_distro_proxy(distro) {
+                        Ok(()) => {
+                            wsl_mutated = true;
+                            let _ = writeln!(
+                                out,
+                                "      Removed pacgate proxy config from '{distro}'."
+                            );
+                        }
+                        Err(err) => {
+                            failed_wsl_distros.push(distro.clone());
+                            let _ = writeln!(
+                                out,
+                                "      [WARN] Could not clean WSL distro '{distro}' ({err}); retaining in recovery manifest."
+                            );
+                        }
                     }
                 }
+            } else {
+                // WSL is unavailable while previously configured distros remain recorded:
+                // treat them as incomplete cleanup so recovery metadata is preserved until WSL
+                // returns (or the user passes `--no-wsl` if WSL was permanently uninstalled).
+                failed_wsl_distros.extend(manifest.configured_wsl_distros.iter().cloned());
+                let _ = writeln!(
+                    out,
+                    "      [WARN] WSL2 is unavailable; retaining [{}] in recovery manifest (re-run 'pacgate uninstall' once WSL is reachable, or pass '--no-wsl' if WSL was permanently uninstalled).",
+                    failed_wsl_distros.join(", ")
+                );
             }
         }
         if failed_wsl_distros.is_empty() {
@@ -931,54 +945,61 @@ where
         }
     }
 
-    // 4. Preserve recovery manifest for failed WSL distros so retry can finish cleanly;
-    //    only remove manifest and binary once every managed component is cleanly reverted.
+    // Helper recovery manifest retaining only remaining uncleaned items (env & .wslconfig are
+    // already reverted above).
+    let make_remaining_manifest = |remaining_distros: Vec<String>| InstallManifest {
+        schema: MANIFEST_SCHEMA_VERSION,
+        installed_exe: manifest.installed_exe.clone(),
+        port: manifest.port,
+        prev_port: None,
+        path_added_dir: None,
+        env_managed: false,
+        orig_http_proxy: None,
+        orig_http_proxy_kind: None,
+        orig_https_proxy: None,
+        orig_https_proxy_kind: None,
+        orig_no_proxy: None,
+        orig_no_proxy_kind: None,
+        wslconfig_managed: false,
+        wslconfig_snapshot: WslConfigSnapshot::default(),
+        configured_wsl_distros: remaining_distros,
+    };
+
     if !failed_wsl_distros.is_empty() {
-        let remaining_manifest = InstallManifest {
-            schema: MANIFEST_SCHEMA_VERSION,
-            installed_exe: manifest.installed_exe.clone(),
-            port: manifest.port,
-            prev_port: None,
-            path_added_dir: None,
-            env_managed: false,
-            orig_http_proxy: None,
-            orig_http_proxy_kind: None,
-            orig_https_proxy: None,
-            orig_https_proxy_kind: None,
-            orig_no_proxy: None,
-            orig_no_proxy_kind: None,
-            wslconfig_managed: false,
-            wslconfig_snapshot: WslConfigSnapshot::default(),
-            configured_wsl_distros: failed_wsl_distros.clone(),
-        };
+        let remaining_manifest = make_remaining_manifest(failed_wsl_distros.clone());
         persist_manifest(&ctx.manifest_path(), &remaining_manifest)?;
         return Err(SetupError::WslFailure(format!(
-            "incomplete uninstall: failed to clean WSL distro(s) [{}]; recovery manifest retained at '{}' — re-run 'pacgate uninstall' once WSL is reachable",
+            "incomplete uninstall: failed to clean WSL distro(s) [{}]; recovery manifest retained at '{}' — re-run 'pacgate uninstall' once WSL is reachable (or pass '--no-wsl' if WSL was uninstalled)",
             failed_wsl_distros.join(", "),
             ctx.manifest_path().display()
         )));
     }
 
-    let _ = fs::remove_file(ctx.manifest_path());
-    let _ = fs::remove_dir(ctx.state_dir.join("tmp"));
-    let _ = writeln!(
-        out,
-        "[4/5] Removed install manifest {}.",
-        ctx.manifest_path().display()
-    );
-
-    // 5. Remove binary unless --keep-binary (MSI true uninstall removes the file itself).
+    // 4. Remove binary unless --keep-binary (MSI true uninstall removes the file itself).
+    //    Done BEFORE deleting the manifest so a locked/unexpected binary retains recovery state.
     if opts.keep_binary {
-        let _ = writeln!(out, "[5/5] Keeping binary on disk (--keep-binary).");
+        let _ = writeln!(out, "[4/5] Keeping binary on disk (--keep-binary).");
     } else {
         let target_exe = PathBuf::from(&manifest.installed_exe);
-        remove_installed_binary(
+        if let Err(err) = remove_installed_binary(
             &target_exe,
             &ctx.current_exe,
             ctx.enforce_windows_paths,
             out,
-        )?;
+        ) {
+            let _ = persist_manifest(&ctx.manifest_path(), &make_remaining_manifest(Vec::new()));
+            return Err(err);
+        }
     }
+
+    // 5. Remove install manifest and clean empty tmp folder once every component is removed.
+    let _ = fs::remove_file(ctx.manifest_path());
+    let _ = fs::remove_dir(ctx.state_dir.join("tmp"));
+    let _ = writeln!(
+        out,
+        "[5/5] Removed install manifest {}.",
+        ctx.manifest_path().display()
+    );
 
     if wsl_mutated {
         handle_wsl_restart(
@@ -1268,12 +1289,24 @@ fn normalize_local_exe_path(path: &Path) -> PathBuf {
     }
 }
 
+fn has_managed_exe_stem(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("pacgate"))
+}
+
 fn resolve_target_paths(
     opts: &InstallCliOptions,
     ctx: &SetupContext,
 ) -> Result<(PathBuf, PathBuf), SetupError> {
     if opts.in_place {
         let exe = normalize_local_exe_path(&ctx.current_exe);
+        if !has_managed_exe_stem(&exe) {
+            return Err(SetupError::InvalidExecutablePath(format!(
+                "--in-place requires the executable to be named '{INSTALLED_EXE_FILENAME}' (got '{}'); rename it to '{INSTALLED_EXE_FILENAME}' or omit '--in-place' to install a copy",
+                exe.display()
+            )));
+        }
         let parent = exe
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -1377,11 +1410,7 @@ fn remove_installed_binary<Out: Write>(
         let utf8 = path_to_utf8(target_exe)?;
         validate_windows_exe_path(utf8)?;
     }
-    let stem_ok = target_exe
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("pacgate"));
-    if !stem_ok {
+    if !has_managed_exe_stem(target_exe) {
         return Err(SetupError::InvalidExecutablePath(format!(
             "refusing to delete unexpected binary path '{}' from install manifest",
             target_exe.display()
@@ -1391,7 +1420,7 @@ fn remove_installed_binary<Out: Write>(
     if !target_exe.exists() {
         let _ = writeln!(
             out,
-            "[5/5] Binary already removed ({}).",
+            "[4/5] Binary already removed ({}).",
             target_exe.display()
         );
         return Ok(());
@@ -1399,7 +1428,7 @@ fn remove_installed_binary<Out: Write>(
 
     let is_self = paths_refer_to_same_file(target_exe, current_exe);
     if !is_self && fs::remove_file(target_exe).is_ok() {
-        let _ = writeln!(out, "[5/5] Removed binary {}.", target_exe.display());
+        let _ = writeln!(out, "[4/5] Removed binary {}.", target_exe.display());
         if let Some(parent) = target_exe.parent() {
             let _ = fs::remove_dir(parent);
         }
@@ -1415,13 +1444,13 @@ fn remove_installed_binary<Out: Write>(
             if schedule_delete_on_reboot(&old_path).unwrap_or(false) {
                 let _ = writeln!(
                     out,
-                    "[5/5] Renamed running binary to {} and scheduled deletion on next reboot.",
+                    "[4/5] Renamed running binary to {} and scheduled deletion on next reboot.",
                     old_path.display()
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "[5/5] Renamed running binary to {}; delete this file after exiting (or re-running install cleans it automatically).",
+                    "[4/5] Renamed running binary to {}; delete this file after exiting (or re-running install cleans it automatically).",
                     old_path.display()
                 );
             }
@@ -3423,5 +3452,161 @@ mod tests {
         assert!(wsl.configured_ports.lock().expect("lock").is_empty());
         assert!(!ctx.manifest_path().is_file());
         assert!(!ctx.default_install_dir.join("pacgate.exe").exists());
+    }
+
+    #[test]
+    fn unavailable_wsl_on_uninstall_retains_recovery_manifest_and_recovers() {
+        let tmp = TempTestDir::new("wslunavail");
+        let ctx = make_ctx(&tmp.0);
+        let env = MockEnv::new(true);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let mut wsl = MockWsl::with_ubuntu();
+        let probe = MockProbe(listening);
+
+        let resolved = resolve_policy(None, CliOverrides::default()).expect("policy");
+        let opts = InstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        assert_eq!(
+            run_install(
+                &opts, &resolved, "test-os", &ctx, &env, &sched, &wsl, &probe, &DummyPac, DummyDns,
+                &DummyAuth, &mut stdin, &mut out,
+            )
+            .expect("install"),
+            ExitCode::SUCCESS
+        );
+        assert!(
+            wsl.configured_ports
+                .lock()
+                .expect("lock")
+                .contains_key("Ubuntu-26.04")
+        );
+
+        // Simulate WSL temporarily unavailable during uninstall: manifest & binary must stay.
+        wsl.available = false;
+        let uninst = UninstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            ..UninstallCliOptions::default()
+        };
+        let err = run_uninstall(
+            &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+        )
+        .expect_err("unavailable WSL with managed distros must preserve manifest");
+        assert!(matches!(err, SetupError::WslFailure(_)));
+        assert!(ctx.manifest_path().is_file());
+        assert!(ctx.default_install_dir.join("pacgate.exe").is_file());
+        assert_eq!(env.get("HTTP_PROXY"), None);
+
+        // When WSL becomes available again, retry cleans the distro, manifest, and binary.
+        wsl.available = true;
+        assert_eq!(
+            run_uninstall(
+                &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+            )
+            .expect("retry uninstall after WSL returns"),
+            ExitCode::SUCCESS
+        );
+        assert!(wsl.configured_ports.lock().expect("lock").is_empty());
+        assert!(!ctx.manifest_path().is_file());
+        assert!(!ctx.default_install_dir.join("pacgate.exe").exists());
+    }
+
+    #[test]
+    fn in_place_install_rejects_non_pacgate_executable_name_before_mutations() {
+        let tmp = TempTestDir::new("inplace_name");
+        let mut ctx = make_ctx(&tmp.0);
+        let release_artifact = ctx
+            .current_exe
+            .parent()
+            .expect("parent")
+            .join("pacgate-x86_64-pc-windows-msvc.exe");
+        fs::write(&release_artifact, b"MZ-RELEASE-ARTIFACT").expect("write artifact");
+        ctx.current_exe = release_artifact;
+
+        let env = MockEnv::new(false);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl {
+            available: false,
+            ..MockWsl::with_ubuntu()
+        };
+        let probe = MockProbe(listening);
+        let resolved = resolve_policy(None, CliOverrides::default()).expect("policy");
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+
+        // --in-place on the unrenamed release artifact must fail before any host mutation.
+        let in_place_opts = InstallCliOptions {
+            in_place: true,
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let err = run_install(
+            &in_place_opts,
+            &resolved,
+            "test-os",
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &DummyPac,
+            DummyDns,
+            &DummyAuth,
+            &mut stdin,
+            &mut out,
+        )
+        .expect_err("non-pacgate stem must be rejected for --in-place");
+        assert!(matches!(err, SetupError::InvalidExecutablePath(_)));
+        assert!(!ctx.manifest_path().exists());
+        assert_eq!(env.get("HTTP_PROXY"), None);
+        assert_eq!(
+            sched
+                .query_task(pacgate_core::setup::DEFAULT_TASK_NAME)
+                .expect("q"),
+            TaskState::NotInstalled
+        );
+
+        // Omitting --in-place copies the release artifact to pacgate.exe and uninstalls cleanly.
+        let copy_opts = InstallCliOptions {
+            in_place: false,
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        assert_eq!(
+            run_install(
+                &copy_opts, &resolved, "test-os", &ctx, &env, &sched, &wsl, &probe, &DummyPac,
+                DummyDns, &DummyAuth, &mut stdin, &mut out,
+            )
+            .expect("copy install from release artifact"),
+            ExitCode::SUCCESS
+        );
+        assert!(ctx.default_install_dir.join("pacgate.exe").is_file());
+
+        let uninst = UninstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            ..UninstallCliOptions::default()
+        };
+        assert_eq!(
+            run_uninstall(
+                &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+            )
+            .expect("clean uninstall"),
+            ExitCode::SUCCESS
+        );
+        assert!(!ctx.default_install_dir.join("pacgate.exe").exists());
+        assert!(!ctx.manifest_path().exists());
     }
 }
