@@ -115,15 +115,17 @@ mod platform {
         ERROR_WINHTTP_AUTODETECTION_FAILED, ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT,
         ERROR_WINHTTP_LOGIN_FAILURE, ERROR_WINHTTP_TIMEOUT,
         ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT, GetLastError, GlobalFree, HInternet,
-        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_AUTO_DETECT_TYPE_DHCP,
-        WINHTTP_AUTO_DETECT_TYPE_DNS_A, WINHTTP_AUTOPROXY_AUTO_DETECT,
-        WINHTTP_AUTOPROXY_CONFIG_URL, WINHTTP_AUTOPROXY_RUN_OUTPROCESS_ONLY,
+        WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_AUTO_DETECT_TYPE_DHCP, WINHTTP_AUTO_DETECT_TYPE_DNS_A,
+        WINHTTP_AUTOPROXY_AUTO_DETECT, WINHTTP_AUTOPROXY_CONFIG_URL,
+        WINHTTP_AUTOPROXY_RUN_INPROCESS, WINHTTP_AUTOPROXY_RUN_OUTPROCESS_ONLY,
         WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
         WINHTTP_FLAG_ASYNC, WINHTTP_RESET_ALL, WINHTTP_RESET_OUT_OF_PROC, WinHttpAsyncResult,
         WinHttpAutoProxyOptions, WinHttpCloseHandle, WinHttpCreateProxyResolver,
         WinHttpCurrentUserIeProxyConfig, WinHttpFreeProxyResult,
-        WinHttpGetIEProxyConfigForCurrentUser, WinHttpGetProxyForUrlEx, WinHttpGetProxyResult,
-        WinHttpOpen, WinHttpProxyResult, WinHttpResetAutoProxy, WinHttpSetStatusCallback,
+        WinHttpGetIEProxyConfigForCurrentUser, WinHttpGetProxyForUrl, WinHttpGetProxyForUrlEx,
+        WinHttpGetProxyResult, WinHttpOpen, WinHttpProxyInfo, WinHttpProxyResult,
+        WinHttpResetAutoProxy, WinHttpSetStatusCallback,
     };
     use crate::ffi::{MAX_WIN32_WIDE_LEN, from_wide_ptr, to_wide_nul};
 
@@ -282,6 +284,37 @@ mod platform {
                 });
             }
             Ok(sess)
+        }
+
+        /// Opens a short-lived synchronous WinHTTP session for the in-process
+        /// `WinHttpGetProxyForUrl` recovery path when `WinHttpAutoProxySvc` is unavailable.
+        fn open_sync() -> Result<Self, PacError> {
+            let agent =
+                to_wide_nul(concat!("pacgate/", env!("CARGO_PKG_VERSION"))).map_err(|detail| {
+                    PacError::PlatformFailure {
+                        code: 0,
+                        detail: detail.to_owned(),
+                    }
+                })?;
+            // SAFETY: `agent` is a valid NUL-terminated UTF-16 string; synchronous session (flags = 0).
+            let handle = unsafe {
+                WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_NO_PROXY,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            };
+            if handle.is_null() {
+                // SAFETY: Calling `GetLastError` immediately after a failed Win32 call is safe.
+                let code = unsafe { GetLastError() };
+                return Err(PacError::PlatformFailure {
+                    code,
+                    detail: "WinHttpOpen (sync) failed".to_owned(),
+                });
+            }
+            Ok(Self { handle })
         }
 
         /// Invalidates both in-process and out-of-process (`WinHttpAutoProxySvc`) PAC caches.
@@ -487,6 +520,7 @@ mod platform {
         fn evaluate_autoproxy(
             session: &WinHttpSession,
             target_url: &str,
+            scheme: &str,
             pac_url: Option<&str>,
         ) -> Result<PacResolution, PacError> {
             let url_wide = to_wide_nul(target_url).map_err(|detail| PacError::PlatformFailure {
@@ -510,63 +544,134 @@ mod platform {
                 ),
             };
 
-            // First try out-of-process WinHttpAutoProxySvc (matches Edge / Windows default);
-            // fall back once to in-process execution only on service error (12178).
-            let mut flags_attempt = base_flags | WINHTTP_AUTOPROXY_RUN_OUTPROCESS_ONLY;
-            for attempt in 0..2 {
-                let resolver = WinHttpProxyResolver::create(session)?;
-                let options = WinHttpAutoProxyOptions {
-                    dw_flags: flags_attempt,
-                    dw_auto_detect_flags: auto_detect_flags,
-                    lpsz_auto_config_url: pac_ptr,
-                    lpv_reserved: ptr::null_mut(),
-                    dw_reserved: 0,
-                    // Security invariant: NEVER silently authenticate when fetching PAC scripts.
-                    f_auto_logon_if_challenged: 0,
-                };
+            // Primary path: out-of-process WinHttpAutoProxySvc via WinHttpGetProxyForUrlEx
+            // (matches Edge and preserves full ordered `PROXY ...; DIRECT` failover entries).
+            let resolver = WinHttpProxyResolver::create(session)?;
+            let options = WinHttpAutoProxyOptions {
+                dw_flags: base_flags | WINHTTP_AUTOPROXY_RUN_OUTPROCESS_ONLY,
+                dw_auto_detect_flags: auto_detect_flags,
+                lpsz_auto_config_url: pac_ptr,
+                lpv_reserved: ptr::null_mut(),
+                dw_reserved: 0,
+                // Security invariant: NEVER silently authenticate when fetching PAC scripts.
+                f_auto_logon_if_challenged: 0,
+            };
 
-                let completion = Arc::new(AsyncCompletion::new());
-                let ctx_ptr = Arc::into_raw(Arc::clone(&completion)) as usize;
-                // SAFETY: `resolver.handle` is a valid async WinHTTP proxy resolver handle,
-                // `url_wide` and `pac_wide` outlive the call, and `ctx_ptr` holds a cloned Arc
-                // reclaimed either by the callback (on `ERROR_IO_PENDING`) or immediately below.
-                let err = unsafe {
-                    WinHttpGetProxyForUrlEx(resolver.handle, url_wide.as_ptr(), &options, ctx_ptr)
-                };
+            let completion = Arc::new(AsyncCompletion::new());
+            let ctx_ptr = Arc::into_raw(Arc::clone(&completion)) as usize;
+            // SAFETY: `resolver.handle` is a valid async WinHTTP proxy resolver handle,
+            // `url_wide` and `pac_wide` outlive the call, and `ctx_ptr` holds a cloned Arc
+            // reclaimed either by the callback (on `ERROR_IO_PENDING`) or immediately below.
+            let err = unsafe {
+                WinHttpGetProxyForUrlEx(resolver.handle, url_wide.as_ptr(), &options, ctx_ptr)
+            };
 
-                let outcome = if err == ERROR_IO_PENDING {
-                    completion.wait_timeout(ASYNC_PAC_TIMEOUT)
+            let outcome = if err == ERROR_IO_PENDING {
+                completion.wait_timeout(ASYNC_PAC_TIMEOUT)
+            } else {
+                // Callback will not run; reclaim the extra Arc reference immediately.
+                // SAFETY: `ctx_ptr` was produced by `Arc::into_raw` above and not consumed.
+                let _ = unsafe { Arc::from_raw(ctx_ptr as *const AsyncCompletion) };
+                if err == ERROR_SUCCESS {
+                    Ok(())
                 } else {
-                    // Callback will not run; reclaim the extra Arc reference immediately.
-                    // SAFETY: `ctx_ptr` was produced by `Arc::into_raw` above and not consumed.
-                    let _ = unsafe { Arc::from_raw(ctx_ptr as *const AsyncCompletion) };
-                    if err == ERROR_SUCCESS {
-                        Ok(())
-                    } else {
-                        Err(err)
-                    }
-                };
+                    Err(err)
+                }
+            };
 
-                match outcome {
-                    Ok(()) => {
-                        let result = ProxyResultGuard::fetch(&resolver)?;
-                        let hops = result.to_hops()?;
-                        return Ok(PacResolution {
-                            hops,
-                            source: PacSource::PacScript,
-                        });
+            match outcome {
+                Ok(()) => {
+                    let result = ProxyResultGuard::fetch(&resolver)?;
+                    let hops = result.to_hops()?;
+                    Ok(PacResolution {
+                        hops,
+                        source: PacSource::PacScript,
+                    })
+                }
+                // `WinHttpGetProxyForUrlEx` always executes out-of-process; if WinHttpAutoProxySvc
+                // is unavailable (12178), fall back to synchronous `WinHttpGetProxyForUrl` with
+                // `WINHTTP_AUTOPROXY_RUN_INPROCESS`.
+                Err(ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR) => Self::evaluate_autoproxy_inproc(
+                    &url_wide,
+                    base_flags,
+                    auto_detect_flags,
+                    pac_ptr,
+                    scheme,
+                ),
+                Err(code) => Err(classify_winhttp_error(code)),
+            }
+        }
+
+        fn evaluate_autoproxy_inproc(
+            url_wide: &[u16],
+            base_flags: u32,
+            auto_detect_flags: u32,
+            pac_ptr: *const u16,
+            scheme: &str,
+        ) -> Result<PacResolution, PacError> {
+            /// RAII guard freeing `WINHTTP_PROXY_INFO` strings via `GlobalFree`.
+            struct ProxyInfoGuard {
+                raw: WinHttpProxyInfo,
+            }
+            impl Drop for ProxyInfoGuard {
+                fn drop(&mut self) {
+                    if !self.raw.lpsz_proxy.is_null() {
+                        // SAFETY: Allocated by WinHTTP; freed once.
+                        let _ = unsafe { GlobalFree(self.raw.lpsz_proxy) };
+                        self.raw.lpsz_proxy = ptr::null_mut();
                     }
-                    Err(code) if attempt == 0 && code == ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR => {
-                        flags_attempt = base_flags;
-                        continue;
+                    if !self.raw.lpsz_proxy_bypass.is_null() {
+                        // SAFETY: Allocated by WinHTTP; freed once.
+                        let _ = unsafe { GlobalFree(self.raw.lpsz_proxy_bypass) };
+                        self.raw.lpsz_proxy_bypass = ptr::null_mut();
                     }
-                    Err(code) => return Err(classify_winhttp_error(code)),
                 }
             }
 
-            Err(PacError::PlatformFailure {
-                code: 0,
-                detail: "WinHttpGetProxyForUrlEx exhausted attempts".to_owned(),
+            let sync_session = WinHttpSession::open_sync()?;
+            let options = WinHttpAutoProxyOptions {
+                dw_flags: base_flags | WINHTTP_AUTOPROXY_RUN_INPROCESS,
+                dw_auto_detect_flags: auto_detect_flags,
+                lpsz_auto_config_url: pac_ptr,
+                lpv_reserved: ptr::null_mut(),
+                dw_reserved: 0,
+                f_auto_logon_if_challenged: 0,
+            };
+            let mut info = ProxyInfoGuard {
+                raw: WinHttpProxyInfo {
+                    dw_access_type: 0,
+                    lpsz_proxy: ptr::null_mut(),
+                    lpsz_proxy_bypass: ptr::null_mut(),
+                },
+            };
+            // SAFETY: `sync_session.handle` is a valid synchronous WinHTTP session handle,
+            // `url_wide` and `pac_ptr` are valid NUL-terminated UTF-16 pointers outliving the call.
+            let ok = unsafe {
+                WinHttpGetProxyForUrl(
+                    sync_session.handle,
+                    url_wide.as_ptr(),
+                    &options,
+                    &mut info.raw,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: Immediately reading Win32 last error after WinHttpGetProxyForUrl failure.
+                let code = unsafe { GetLastError() };
+                return Err(classify_winhttp_error(code));
+            }
+            if info.raw.dw_access_type == WINHTTP_ACCESS_TYPE_NAMED_PROXY {
+                // SAFETY: Pointer comes from `WinHttpGetProxyForUrl` and is checked for non-null.
+                let proxy_str = unsafe { from_wide_ptr(info.raw.lpsz_proxy, MAX_WIN32_WIDE_LEN) }
+                    .unwrap_or_default();
+                let hops = parse_winhttp_proxy_list(&proxy_str, scheme)?;
+                return Ok(PacResolution {
+                    hops,
+                    source: PacSource::PacScript,
+                });
+            }
+            Ok(PacResolution {
+                hops: vec![ProxyHop::Direct],
+                source: PacSource::PacScript,
             })
         }
     }
@@ -646,7 +751,7 @@ mod platform {
                     state.session = Some(sess);
                 }
                 let res = match state.session.as_ref() {
-                    Some(sess) => Self::evaluate_autoproxy(sess, target_url, Some(pac_url)),
+                    Some(sess) => Self::evaluate_autoproxy(sess, target_url, scheme, Some(pac_url)),
                     None => Err(PacError::PlatformFailure {
                         code: 0,
                         detail: "WinHTTP session unavailable".to_owned(),
@@ -669,7 +774,7 @@ mod platform {
                     state.session = Some(sess);
                 }
                 let res = match state.session.as_ref() {
-                    Some(sess) => Self::evaluate_autoproxy(sess, target_url, None),
+                    Some(sess) => Self::evaluate_autoproxy(sess, target_url, scheme, None),
                     None => Err(PacError::PlatformFailure {
                         code: 0,
                         detail: "WinHTTP session unavailable".to_owned(),

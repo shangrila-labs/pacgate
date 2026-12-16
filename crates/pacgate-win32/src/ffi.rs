@@ -138,10 +138,12 @@ pub mod win {
 
     // --- WinHTTP constants ---
     pub const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
+    pub const WINHTTP_ACCESS_TYPE_NAMED_PROXY: u32 = 3;
     pub const WINHTTP_FLAG_ASYNC: u32 = 0x1000_0000;
 
     pub const WINHTTP_AUTOPROXY_AUTO_DETECT: u32 = 0x0000_0001;
     pub const WINHTTP_AUTOPROXY_CONFIG_URL: u32 = 0x0000_0002;
+    pub const WINHTTP_AUTOPROXY_RUN_INPROCESS: u32 = 0x0001_0000;
     pub const WINHTTP_AUTOPROXY_RUN_OUTPROCESS_ONLY: u32 = 0x0002_0000;
 
     pub const WINHTTP_AUTO_DETECT_TYPE_DHCP: u32 = 0x0000_0001;
@@ -226,6 +228,14 @@ pub mod win {
         pub lpv_reserved: *mut u8,
         pub dw_reserved: u32,
         pub f_auto_logon_if_challenged: i32,
+    }
+
+    /// Win32 `WINHTTP_PROXY_INFO`.
+    #[repr(C)]
+    pub struct WinHttpProxyInfo {
+        pub dw_access_type: u32,
+        pub lpsz_proxy: *mut u16,
+        pub lpsz_proxy_bypass: *mut u16,
     }
 
     /// Win32 `WINHTTP_ASYNC_RESULT`.
@@ -345,6 +355,11 @@ pub mod win {
         assert!(offset_of!(WinHttpAutoProxyOptions, dw_reserved) == 24);
         assert!(offset_of!(WinHttpAutoProxyOptions, f_auto_logon_if_challenged) == 28);
 
+        assert!(size_of::<WinHttpProxyInfo>() == 24);
+        assert!(offset_of!(WinHttpProxyInfo, dw_access_type) == 0);
+        assert!(offset_of!(WinHttpProxyInfo, lpsz_proxy) == 8);
+        assert!(offset_of!(WinHttpProxyInfo, lpsz_proxy_bypass) == 16);
+
         assert!(size_of::<WinHttpAsyncResult>() == 16);
         assert!(offset_of!(WinHttpAsyncResult, dw_result) == 0);
         assert!(offset_of!(WinHttpAsyncResult, dw_error) == 8);
@@ -418,6 +433,12 @@ pub mod win {
         ) -> *const u8;
         pub fn WinHttpGetIEProxyConfigForCurrentUser(
             p_proxy_config: *mut WinHttpCurrentUserIeProxyConfig,
+        ) -> i32;
+        pub fn WinHttpGetProxyForUrl(
+            h_session: HInternet,
+            lpcwsz_url: *const u16,
+            p_auto_proxy_options: *const WinHttpAutoProxyOptions,
+            p_proxy_info: *mut WinHttpProxyInfo,
         ) -> i32;
         pub fn WinHttpCreateProxyResolver(h_session: HInternet, ph_resolver: *mut HInternet)
         -> u32;
