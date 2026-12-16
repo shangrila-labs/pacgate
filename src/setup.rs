@@ -480,283 +480,505 @@ where
         return Err(SetupError::PortInUse(port));
     }
 
-    // 2. Stage & atomically install binary (unless --in-place or already running from target).
-    if will_copy_binary {
-        let _ = writeln!(out, "[2/6] Installing binary to {target_exe_str}...");
-        install_binary_atomically(&ctx.current_exe, &install_dir, &target_exe)?;
-    } else {
-        let _ = writeln!(out, "[2/6] Registering binary in place: {target_exe_str}");
-    }
-    working_manifest.installed_exe = target_exe_str.to_owned();
-    persist_manifest(&ctx.manifest_path(), &working_manifest)?;
+    // Track per-step mutations so `--rollback-on-failure` (used by MSI upgrades and CLI-to-MSI
+    // migrations) can cleanly restore the prior task, User PATH, HKCU\Environment, .wslconfig,
+    // WSL distros, and install-state.ini before Windows Installer rolls back the new binary.
+    let mut task_mutated = false;
+    let mut path_mutated = false;
+    let mut env_vars_mutated = false;
+    let mut wslconfig_mutated = false;
+    let mut created_wslconfig_backup = false;
+    let mut applied_wsl_distros: Vec<String> = Vec::new();
+    let mut failed_wsl_distro: Option<String> = None;
 
-    // 3. Register and start per-user headless Scheduled Task.
-    let _ = writeln!(
-        out,
-        "[3/6] Registering and starting per-user headless logon task '{task_name}'..."
-    );
-    scheduler.create_task_from_xml(&task_name, &task_xml)?;
-    scheduler.start_task(&task_name)?;
-
-    // 4. Update HKCU\Environment (User PATH + HTTP_PROXY/HTTPS_PROXY/NO_PROXY) + broadcast.
-    let mut env_changed = false;
-
-    if !opts.no_path {
-        let mut working_path_val = cur_path_entry
-            .as_ref()
-            .map(|e| e.value.clone())
-            .unwrap_or_default();
-        let path_kind = cur_path_entry
-            .as_ref()
-            .map_or(EnvValueKind::ExpandSz, |e| e.kind);
-
-        // If upgrading to a different install directory (or recovering from an interrupted move),
-        // remove stale pacgate PATH entries while retaining recovery metadata until the write lands.
-        let mut stale_dirs: Vec<String> = Vec::new();
-        if let Some(ref prev_dir) = working_manifest.path_added_dir
-            && !prev_dir.eq_ignore_ascii_case(install_dir_str)
-        {
-            stale_dirs.push(prev_dir.clone());
+    let apply_result: Result<bool, SetupError> = (|| {
+        // 2. Stage & atomically install binary (unless --in-place or already running from target).
+        if will_copy_binary {
+            let _ = writeln!(out, "[2/6] Installing binary to {target_exe_str}...");
+            install_binary_atomically(&ctx.current_exe, &install_dir, &target_exe)?;
+        } else {
+            let _ = writeln!(out, "[2/6] Registering binary in place: {target_exe_str}");
         }
-        for pending_dir in &working_manifest.pending_path_added_dirs {
-            if !pending_dir.eq_ignore_ascii_case(install_dir_str)
-                && !stale_dirs
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(pending_dir))
-            {
-                stale_dirs.push(pending_dir.clone());
-            }
-        }
-        let moved_install_dir = !stale_dirs.is_empty();
-        let mut removed_stale_path = false;
-        for stale in &stale_dirs {
-            let cleaned = remove_windows_path(&working_path_val, stale);
-            if cleaned != working_path_val {
-                working_path_val = cleaned;
-                removed_stale_path = true;
-            }
-        }
+        working_manifest.installed_exe = target_exe_str.to_owned();
+        persist_manifest(&ctx.manifest_path(), &working_manifest)?;
 
-        let (updated_path, added) = merge_windows_path(
-            if working_path_val.is_empty() {
-                None
-            } else {
-                Some(working_path_val.as_str())
-            },
-            install_dir_str,
+        // 3. Register and start per-user headless Scheduled Task.
+        let _ = writeln!(
+            out,
+            "[3/6] Registering and starting per-user headless logon task '{task_name}'..."
         );
-        if added || removed_stale_path {
-            // Retain the old `path_added_dir` AND accumulate every in-flight destination in
-            // `pending_path_added_dirs` BEFORE mutating `HKCU\Environment\Path`, so chained
-            // interrupted migrations never lose track of a previously applied directory.
-            if added
-                && !working_manifest
-                    .pending_path_added_dirs
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(install_dir_str))
+        task_mutated = true;
+        scheduler.create_task_from_xml(&task_name, &task_xml)?;
+        scheduler.start_task(&task_name)?;
+
+        // 4. Update HKCU\Environment (User PATH + HTTP_PROXY/HTTPS_PROXY/NO_PROXY) + broadcast.
+        let mut env_changed = false;
+
+        if !opts.no_path {
+            let mut working_path_val = cur_path_entry
+                .as_ref()
+                .map(|e| e.value.clone())
+                .unwrap_or_default();
+            let path_kind = cur_path_entry
+                .as_ref()
+                .map_or(EnvValueKind::ExpandSz, |e| e.kind);
+
+            // If upgrading to a different install directory (or recovering from an interrupted move),
+            // remove stale pacgate PATH entries while retaining recovery metadata until the write lands.
+            let mut stale_dirs: Vec<String> = Vec::new();
+            if let Some(ref prev_dir) = working_manifest.path_added_dir
+                && !prev_dir.eq_ignore_ascii_case(install_dir_str)
             {
-                working_manifest
-                    .pending_path_added_dirs
-                    .push(install_dir_str.to_owned());
+                stale_dirs.push(prev_dir.clone());
             }
+            for pending_dir in &working_manifest.pending_path_added_dirs {
+                if !pending_dir.eq_ignore_ascii_case(install_dir_str)
+                    && !stale_dirs
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(pending_dir))
+                {
+                    stale_dirs.push(pending_dir.clone());
+                }
+            }
+            let moved_install_dir = !stale_dirs.is_empty();
+            let mut removed_stale_path = false;
+            for stale in &stale_dirs {
+                let cleaned = remove_windows_path(&working_path_val, stale);
+                if cleaned != working_path_val {
+                    working_path_val = cleaned;
+                    removed_stale_path = true;
+                }
+            }
+
+            let (updated_path, added) = merge_windows_path(
+                if working_path_val.is_empty() {
+                    None
+                } else {
+                    Some(working_path_val.as_str())
+                },
+                install_dir_str,
+            );
+            if added || removed_stale_path {
+                // Retain the old `path_added_dir` AND accumulate every in-flight destination in
+                // `pending_path_added_dirs` BEFORE mutating `HKCU\Environment\Path`, so chained
+                // interrupted migrations never lose track of a previously applied directory.
+                if added
+                    && !working_manifest
+                        .pending_path_added_dirs
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(install_dir_str))
+                {
+                    working_manifest
+                        .pending_path_added_dirs
+                        .push(install_dir_str.to_owned());
+                }
+                persist_manifest(&ctx.manifest_path(), &working_manifest)?;
+                path_mutated = true;
+                env_store.set_var(
+                    "Path",
+                    &EnvEntry {
+                        value: updated_path,
+                        kind: path_kind,
+                    },
+                )?;
+                // PATH write succeeded: commit the new managed directory and clear pending state.
+                if added {
+                    working_manifest.path_added_dir = Some(install_dir_str.to_owned());
+                } else if moved_install_dir {
+                    working_manifest.path_added_dir = None;
+                }
+                working_manifest.pending_path_added_dirs.clear();
+                persist_manifest(&ctx.manifest_path(), &working_manifest)?;
+                env_changed = true;
+            }
+        }
+
+        if !opts.no_env {
+            let was_env_managed = working_manifest.env_managed;
+            if !was_env_managed {
+                working_manifest.env_managed = true;
+                working_manifest.orig_http_proxy = cur_http_entry.as_ref().map(|e| e.value.clone());
+                working_manifest.orig_http_proxy_kind = cur_http_entry.as_ref().map(|e| e.kind);
+                working_manifest.orig_https_proxy =
+                    cur_https_entry.as_ref().map(|e| e.value.clone());
+                working_manifest.orig_https_proxy_kind = cur_https_entry.as_ref().map(|e| e.kind);
+                working_manifest.orig_no_proxy =
+                    cur_no_proxy_entry.as_ref().map(|e| e.value.clone());
+                working_manifest.orig_no_proxy_kind = cur_no_proxy_entry.as_ref().map(|e| e.kind);
+            } else if !working_manifest
+                .managed_proxy_ports
+                .contains(&working_manifest.port)
+            {
+                // Retain the current manifest port alongside any previously pending ports before
+                // starting another port migration, so chained interrupted retries still revert cleanly.
+                working_manifest
+                    .managed_proxy_ports
+                    .push(working_manifest.port);
+            }
+            if !working_manifest.managed_proxy_ports.contains(&port) {
+                working_manifest.managed_proxy_ports.push(port);
+            }
+            working_manifest.port = port;
+            // Checkpoint original environment values, registry kinds, and all in-flight managed ports
+            // BEFORE overwriting HKCU\Environment.
             persist_manifest(&ctx.manifest_path(), &working_manifest)?;
+
+            let merged_no_proxy =
+                merge_no_proxy(cur_no_proxy_entry.as_ref().map(|e| e.value.as_str()));
+            let no_proxy_kind = cur_no_proxy_entry
+                .as_ref()
+                .map_or(EnvValueKind::Sz, |e| e.kind);
+            env_vars_mutated = true;
             env_store.set_var(
-                "Path",
+                "HTTP_PROXY",
                 &EnvEntry {
-                    value: updated_path,
-                    kind: path_kind,
+                    value: proxy_url.clone(),
+                    kind: EnvValueKind::Sz,
                 },
             )?;
-            // PATH write succeeded: commit the new managed directory and clear pending state.
-            if added {
-                working_manifest.path_added_dir = Some(install_dir_str.to_owned());
-            } else if moved_install_dir {
-                working_manifest.path_added_dir = None;
-            }
-            working_manifest.pending_path_added_dirs.clear();
+            env_store.set_var(
+                "HTTPS_PROXY",
+                &EnvEntry {
+                    value: proxy_url.clone(),
+                    kind: EnvValueKind::Sz,
+                },
+            )?;
+            env_store.set_var(
+                "NO_PROXY",
+                &EnvEntry {
+                    value: merged_no_proxy,
+                    kind: no_proxy_kind,
+                },
+            )?;
+            // Every proxy variable now points to `port`; collapse recovery ports and checkpoint.
+            working_manifest.managed_proxy_ports = vec![port];
             persist_manifest(&ctx.manifest_path(), &working_manifest)?;
             env_changed = true;
-        }
-    }
-
-    if !opts.no_env {
-        let was_env_managed = working_manifest.env_managed;
-        if !was_env_managed {
-            working_manifest.env_managed = true;
-            working_manifest.orig_http_proxy = cur_http_entry.as_ref().map(|e| e.value.clone());
-            working_manifest.orig_http_proxy_kind = cur_http_entry.as_ref().map(|e| e.kind);
-            working_manifest.orig_https_proxy = cur_https_entry.as_ref().map(|e| e.value.clone());
-            working_manifest.orig_https_proxy_kind = cur_https_entry.as_ref().map(|e| e.kind);
-            working_manifest.orig_no_proxy = cur_no_proxy_entry.as_ref().map(|e| e.value.clone());
-            working_manifest.orig_no_proxy_kind = cur_no_proxy_entry.as_ref().map(|e| e.kind);
-        } else if !working_manifest
-            .managed_proxy_ports
-            .contains(&working_manifest.port)
-        {
-            // Retain the current manifest port alongside any previously pending ports before
-            // starting another port migration, so chained interrupted retries still revert cleanly.
-            working_manifest
-                .managed_proxy_ports
-                .push(working_manifest.port);
-        }
-        if !working_manifest.managed_proxy_ports.contains(&port) {
-            working_manifest.managed_proxy_ports.push(port);
-        }
-        working_manifest.port = port;
-        // Checkpoint original environment values, registry kinds, and all in-flight managed ports
-        // BEFORE overwriting HKCU\Environment.
-        persist_manifest(&ctx.manifest_path(), &working_manifest)?;
-
-        let merged_no_proxy = merge_no_proxy(cur_no_proxy_entry.as_ref().map(|e| e.value.as_str()));
-        let no_proxy_kind = cur_no_proxy_entry
-            .as_ref()
-            .map_or(EnvValueKind::Sz, |e| e.kind);
-        env_store.set_var(
-            "HTTP_PROXY",
-            &EnvEntry {
-                value: proxy_url.clone(),
-                kind: EnvValueKind::Sz,
-            },
-        )?;
-        env_store.set_var(
-            "HTTPS_PROXY",
-            &EnvEntry {
-                value: proxy_url.clone(),
-                kind: EnvValueKind::Sz,
-            },
-        )?;
-        env_store.set_var(
-            "NO_PROXY",
-            &EnvEntry {
-                value: merged_no_proxy,
-                kind: no_proxy_kind,
-            },
-        )?;
-        // Every proxy variable now points to `port`; collapse recovery ports and checkpoint.
-        working_manifest.managed_proxy_ports = vec![port];
-        persist_manifest(&ctx.manifest_path(), &working_manifest)?;
-        env_changed = true;
-    } else if working_manifest.env_managed && working_manifest.port != port {
-        if working_manifest.managed_proxy_ports.is_empty() {
-            working_manifest
-                .managed_proxy_ports
-                .push(working_manifest.port);
-        }
-        let _ = writeln!(
-            out,
-            "[WARN] Port changed from {} to {port} with --no-env; HKCU\\Environment proxy variables still point to {}.",
-            working_manifest.port, working_manifest.port
-        );
-    }
-
-    if env_changed {
-        env_store.broadcast_change()?;
-        let _ = writeln!(
-            out,
-            "[4/6] Updated HKCU\\Environment and broadcast WM_SETTINGCHANGE."
-        );
-    } else {
-        let _ = writeln!(out, "[4/6] HKCU\\Environment unchanged.");
-    }
-
-    // 5. Configure .wslconfig and targeted WSL2 Linux distros (when WSL is present).
-    let mut wsl_mutated = false;
-
-    if opts.no_wsl {
-        if prev_port != port && !working_manifest.configured_wsl_distros.is_empty() {
-            let _ = writeln!(
-                out,
-                "[WARN] Port changed from {prev_port} to {port} with --no-wsl; previously configured WSL distro(s) [{}] still point to {prev_port}.",
-                working_manifest.configured_wsl_distros.join(", ")
-            );
-        }
-        let _ = writeln!(out, "[5/6] Skipping WSL2 configuration (--no-wsl).");
-    } else if !wsl_available {
-        let _ = writeln!(
-            out,
-            "[5/6] WSL2 not detected on this host; skipping .wslconfig and Linux distro setup."
-        );
-    } else {
-        if let Some(merged) = wslconfig_merge {
-            if !working_manifest.wslconfig_managed {
-                working_manifest.wslconfig_managed = true;
-                working_manifest.wslconfig_snapshot = merged.snapshot;
-            } else if !working_manifest.wslconfig_snapshot.managed_networking_mode
-                && merged.snapshot.managed_networking_mode
-            {
-                working_manifest.wslconfig_snapshot.managed_networking_mode = true;
-                working_manifest.wslconfig_snapshot.orig_networking_mode =
-                    merged.snapshot.orig_networking_mode;
-            }
-            // Checkpoint .wslconfig baseline BEFORE writing to disk.
-            persist_manifest(&ctx.manifest_path(), &working_manifest)?;
-
-            if merged.changed {
-                if existing_wslconfig.is_some() && !ctx.wslconfig_backup_path().exists() {
-                    fs::copy(ctx.wslconfig_path(), ctx.wslconfig_backup_path()).map_err(|e| {
-                        SetupError::Io(format!("failed to create one-time .wslconfig backup: {e}"))
-                    })?;
-                }
-                write_file_atomically(&ctx.wslconfig_path(), &merged.content)?;
-                wsl_mutated = true;
+        } else if working_manifest.env_managed && working_manifest.port != port {
+            if working_manifest.managed_proxy_ports.is_empty() {
+                working_manifest
+                    .managed_proxy_ports
+                    .push(working_manifest.port);
             }
             let _ = writeln!(
                 out,
-                "[5/6] .wslconfig ready (networkingMode={}, dnsTunneling=true, autoProxy=false).",
-                merged
-                    .effective_networking_mode
-                    .as_deref()
-                    .unwrap_or("keep")
+                "[WARN] Port changed from {} to {port} with --no-env; HKCU\\Environment proxy variables still point to {}.",
+                working_manifest.port, working_manifest.port
             );
         }
 
-        // Prune distros that were uninstalled externally when migrating on a port change.
-        if prev_port != port || working_manifest.wsl_configured_port != Some(port) {
-            working_manifest.configured_wsl_distros.retain(|d| {
-                installed_distros
-                    .iter()
-                    .any(|inst| inst.name.eq_ignore_ascii_case(d))
-            });
-        }
-
-        if target_distros.is_empty() {
+        if env_changed {
+            env_store.broadcast_change()?;
             let _ = writeln!(
                 out,
-                "      No user WSL distributions installed (internal runtimes skipped)."
+                "[4/6] Updated HKCU\\Environment and broadcast WM_SETTINGCHANGE."
             );
         } else {
-            for distro in &target_distros {
-                if !working_manifest
-                    .configured_wsl_distros
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(distro))
+            let _ = writeln!(out, "[4/6] HKCU\\Environment unchanged.");
+        }
+
+        // 5. Configure .wslconfig and targeted WSL2 Linux distros (when WSL is present).
+        let mut wsl_mutated = false;
+
+        if opts.no_wsl {
+            if prev_port != port && !working_manifest.configured_wsl_distros.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "[WARN] Port changed from {prev_port} to {port} with --no-wsl; previously configured WSL distro(s) [{}] still point to {prev_port}.",
+                    working_manifest.configured_wsl_distros.join(", ")
+                );
+            }
+            let _ = writeln!(out, "[5/6] Skipping WSL2 configuration (--no-wsl).");
+        } else if !wsl_available {
+            let _ = writeln!(
+                out,
+                "[5/6] WSL2 not detected on this host; skipping .wslconfig and Linux distro setup."
+            );
+        } else {
+            if let Some(merged) = wslconfig_merge {
+                if !working_manifest.wslconfig_managed {
+                    working_manifest.wslconfig_managed = true;
+                    working_manifest.wslconfig_snapshot = merged.snapshot;
+                } else if !working_manifest.wslconfig_snapshot.managed_networking_mode
+                    && merged.snapshot.managed_networking_mode
                 {
-                    working_manifest.configured_wsl_distros.push(distro.clone());
+                    working_manifest.wslconfig_snapshot.managed_networking_mode = true;
+                    working_manifest.wslconfig_snapshot.orig_networking_mode =
+                        merged.snapshot.orig_networking_mode;
                 }
-                // Checkpoint distro membership BEFORE mutating guest files so partial writes can
-                // always be reverted cleanly by `pacgate uninstall`.
+                // Checkpoint .wslconfig baseline BEFORE writing to disk.
                 persist_manifest(&ctx.manifest_path(), &working_manifest)?;
-                wsl.apply_distro_proxy(distro, port)?;
-                wsl_mutated = true;
-                let _ = writeln!(out, "      Configured WSL2 distro '{distro}'.");
-            }
-        }
-        working_manifest.wsl_configured_port = if working_manifest.configured_wsl_distros.is_empty()
-        {
-            None
-        } else {
-            Some(port)
-        };
-    }
 
-    // 6. Final manifest checkpoint confirming complete state.
-    working_manifest.port = port;
-    persist_manifest(&ctx.manifest_path(), &working_manifest)?;
-    let _ = writeln!(
-        out,
-        "[6/6] Saved install manifest to {}.",
-        ctx.manifest_path().display()
-    );
+                if merged.changed {
+                    if existing_wslconfig.is_some() && !ctx.wslconfig_backup_path().exists() {
+                        fs::copy(ctx.wslconfig_path(), ctx.wslconfig_backup_path()).map_err(
+                            |e| {
+                                SetupError::Io(format!(
+                                    "failed to create one-time .wslconfig backup: {e}"
+                                ))
+                            },
+                        )?;
+                        created_wslconfig_backup = true;
+                    }
+                    wslconfig_mutated = true;
+                    write_file_atomically(&ctx.wslconfig_path(), &merged.content)?;
+                    wsl_mutated = true;
+                }
+                let _ = writeln!(
+                    out,
+                    "[5/6] .wslconfig ready (networkingMode={}, dnsTunneling=true, autoProxy=false).",
+                    merged
+                        .effective_networking_mode
+                        .as_deref()
+                        .unwrap_or("keep")
+                );
+            }
+
+            // Prune distros that were uninstalled externally when migrating on a port change.
+            if prev_port != port || working_manifest.wsl_configured_port != Some(port) {
+                working_manifest.configured_wsl_distros.retain(|d| {
+                    installed_distros
+                        .iter()
+                        .any(|inst| inst.name.eq_ignore_ascii_case(d))
+                });
+            }
+
+            if target_distros.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "      No user WSL distributions installed (internal runtimes skipped)."
+                );
+            } else {
+                for distro in &target_distros {
+                    if !working_manifest
+                        .configured_wsl_distros
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(distro))
+                    {
+                        working_manifest.configured_wsl_distros.push(distro.clone());
+                    }
+                    // Checkpoint distro membership BEFORE mutating guest files so partial writes can
+                    // always be reverted cleanly by `pacgate uninstall`.
+                    persist_manifest(&ctx.manifest_path(), &working_manifest)?;
+                    if let Err(err) = wsl.apply_distro_proxy(distro, port) {
+                        failed_wsl_distro = Some(distro.clone());
+                        return Err(err);
+                    }
+                    applied_wsl_distros.push(distro.clone());
+                    wsl_mutated = true;
+                    let _ = writeln!(out, "      Configured WSL2 distro '{distro}'.");
+                }
+            }
+            working_manifest.wsl_configured_port =
+                if working_manifest.configured_wsl_distros.is_empty() {
+                    None
+                } else {
+                    Some(port)
+                };
+        }
+
+        // 6. Final manifest checkpoint confirming complete state.
+        working_manifest.port = port;
+        persist_manifest(&ctx.manifest_path(), &working_manifest)?;
+        let _ = writeln!(
+            out,
+            "[6/6] Saved install manifest to {}.",
+            ctx.manifest_path().display()
+        );
+        Ok(wsl_mutated)
+    })();
+
+    let wsl_mutated = match apply_result {
+        Ok(mutated) => mutated,
+        Err(err) => {
+            if opts.rollback_on_failure {
+                let mut host_rollback_ok = true;
+                if task_mutated {
+                    let _ = scheduler.stop_task(&task_name);
+                    wait_for_port_stopped(probe, port, Duration::from_secs(3));
+                    if existing_task == TaskState::NotInstalled {
+                        if scheduler.delete_task(&task_name).is_err() {
+                            host_rollback_ok = false;
+                        }
+                    } else if let Some(ref prev) = existing_manifest {
+                        let prev_task_exe =
+                            if validate_windows_exe_path(&prev.installed_exe).is_ok() {
+                                prev.installed_exe.as_str()
+                            } else {
+                                ctx.task_exe_path_override
+                                    .as_deref()
+                                    .unwrap_or(prev.installed_exe.as_str())
+                            };
+                        match render_scheduled_task_xml(&ctx.task_user_id, prev_task_exe, prev.port)
+                        {
+                            Ok(prev_xml) => {
+                                if scheduler
+                                    .create_task_from_xml(&task_name, &prev_xml)
+                                    .is_err()
+                                {
+                                    host_rollback_ok = false;
+                                }
+                            }
+                            Err(_) => host_rollback_ok = false,
+                        }
+                    } else {
+                        host_rollback_ok = false;
+                    }
+                }
+
+                if path_mutated || env_vars_mutated {
+                    if path_mutated
+                        && restore_env_snapshot(env_store, "Path", cur_path_entry.as_ref()).is_err()
+                    {
+                        host_rollback_ok = false;
+                    }
+                    if env_vars_mutated {
+                        if restore_env_snapshot(env_store, "HTTP_PROXY", cur_http_entry.as_ref())
+                            .is_err()
+                        {
+                            host_rollback_ok = false;
+                        }
+                        if restore_env_snapshot(env_store, "HTTPS_PROXY", cur_https_entry.as_ref())
+                            .is_err()
+                        {
+                            host_rollback_ok = false;
+                        }
+                        if restore_env_snapshot(env_store, "NO_PROXY", cur_no_proxy_entry.as_ref())
+                            .is_err()
+                        {
+                            host_rollback_ok = false;
+                        }
+                    }
+                    let _ = env_store.broadcast_change();
+                }
+
+                if wslconfig_mutated {
+                    match existing_wslconfig {
+                        Some(ref orig) => {
+                            if write_file_atomically(&ctx.wslconfig_path(), orig).is_err() {
+                                host_rollback_ok = false;
+                            }
+                        }
+                        None => {
+                            if let Err(e) = fs::remove_file(ctx.wslconfig_path())
+                                && e.kind() != io::ErrorKind::NotFound
+                            {
+                                host_rollback_ok = false;
+                            }
+                        }
+                    }
+                    if created_wslconfig_backup {
+                        let _ = fs::remove_file(ctx.wslconfig_backup_path());
+                    }
+                }
+
+                let mut unreverted_new_distros: Vec<String> = Vec::new();
+                let prev_wsl_port = existing_manifest
+                    .as_ref()
+                    .and_then(|p| p.wsl_configured_port.or(Some(p.port)));
+                for distro in &applied_wsl_distros {
+                    let was_configured = existing_manifest.as_ref().is_some_and(|p| {
+                        p.configured_wsl_distros
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(distro))
+                    });
+                    if !was_configured {
+                        if wsl.remove_distro_proxy(distro).is_err()
+                            && !unreverted_new_distros
+                                .iter()
+                                .any(|d| d.eq_ignore_ascii_case(distro))
+                        {
+                            unreverted_new_distros.push(distro.clone());
+                        }
+                    } else if let Some(old_port) = prev_wsl_port
+                        && old_port != port
+                    {
+                        let _ = wsl.apply_distro_proxy(distro, old_port);
+                    }
+                }
+                if let Some(ref failed_distro) = failed_wsl_distro {
+                    let was_configured = existing_manifest.as_ref().is_some_and(|p| {
+                        p.configured_wsl_distros
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(failed_distro))
+                    });
+                    if !was_configured {
+                        if wsl.remove_distro_proxy(failed_distro).is_err()
+                            && !unreverted_new_distros
+                                .iter()
+                                .any(|d| d.eq_ignore_ascii_case(failed_distro))
+                        {
+                            unreverted_new_distros.push(failed_distro.clone());
+                        }
+                    } else if let Some(old_port) = prev_wsl_port
+                        && old_port != port
+                    {
+                        let _ = wsl.apply_distro_proxy(failed_distro, old_port);
+                    }
+                }
+
+                if let Some(ref prev) = existing_manifest {
+                    let mut restored_manifest = prev.clone();
+                    for distro in unreverted_new_distros {
+                        if !restored_manifest
+                            .configured_wsl_distros
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&distro))
+                        {
+                            restored_manifest.configured_wsl_distros.push(distro);
+                        }
+                    }
+                    // Restore install-state.ini whenever task, PATH, env, and .wslconfig rolled
+                    // back cleanly (keeping any unreverted new WSL distro tracked for uninstall).
+                    if host_rollback_ok {
+                        let _ = persist_manifest(&ctx.manifest_path(), &restored_manifest);
+                    }
+
+                    // When migrating from a different executable path (e.g., custom CLI dir ->
+                    // MSI), the prior binary remains intact on disk outside MSI's file rollback
+                    // target, so restart its task right here. When upgrading in place on the same
+                    // path, leave it stopped until MSI finishes restoring the old binary
+                    // (RollbackRestartPacgate).
+                    let prev_exe_path = PathBuf::from(&prev.installed_exe);
+                    let same_as_prev = paths_refer_to_same_file(&prev_exe_path, &target_exe);
+                    if existing_task == TaskState::Running && !(opts.in_place && same_as_prev) {
+                        let _ = scheduler.start_task(&task_name);
+                    }
+                } else if host_rollback_ok {
+                    if unreverted_new_distros.is_empty() {
+                        let _ = fs::remove_file(ctx.manifest_path());
+                    } else {
+                        let residual_manifest = InstallManifest {
+                            schema: MANIFEST_SCHEMA_VERSION,
+                            installed_exe: target_exe_str.to_owned(),
+                            port,
+                            managed_proxy_ports: Vec::new(),
+                            path_added_dir: None,
+                            pending_path_added_dirs: Vec::new(),
+                            env_managed: false,
+                            orig_http_proxy: None,
+                            orig_http_proxy_kind: None,
+                            orig_https_proxy: None,
+                            orig_https_proxy_kind: None,
+                            orig_no_proxy: None,
+                            orig_no_proxy_kind: None,
+                            wslconfig_managed: false,
+                            wslconfig_snapshot: WslConfigSnapshot::default(),
+                            configured_wsl_distros: unreverted_new_distros,
+                            wsl_configured_port: Some(port),
+                        };
+                        let _ = persist_manifest(&ctx.manifest_path(), &residual_manifest);
+                    }
+                }
+
+                let _ = writeln!(
+                    out,
+                    "[ROLLBACK] Install failed ({err}); restored prior host state (complete={host_rollback_ok})."
+                );
+            }
+            return Err(err);
+        }
+    };
 
     // Optional WSL restart handling.
     if wsl_mutated {
@@ -1675,6 +1897,17 @@ fn remove_installed_binary<Out: Write>(
             "unable to remove '{}': {e}",
             target_exe.display()
         ))),
+    }
+}
+
+fn restore_env_snapshot<E: UserEnvStore>(
+    env_store: &E,
+    name: &str,
+    snapshot: Option<&EnvEntry>,
+) -> Result<(), SetupError> {
+    match snapshot {
+        Some(entry) => env_store.set_var(name, entry),
+        None => env_store.delete_var(name),
     }
 }
 
@@ -4485,5 +4718,281 @@ mod tests {
             sched.query_task(&task_name).expect("q"),
             TaskState::Disabled
         );
+    }
+
+    #[test]
+    fn custom_dir_cli_to_msi_migration_failure_restores_cli_state_and_restarts_daemon() {
+        let tmp = TempTestDir::new("msi_cli_rollback");
+        let custom_dir = tmp.0.join("Applications");
+        let msi_dir = tmp.0.join("Programs").join("pacgate");
+        fs::create_dir_all(&msi_dir).expect("mkdir msi");
+        let msi_exe = msi_dir.join("pacgate.exe");
+        fs::write(&msi_exe, b"MZ-MSI-NEW").expect("write msi exe");
+
+        let mut ctx_cli = make_ctx(&tmp.0);
+        let win_custom_exe = r"C:\Users\dev\Applications\pacgate.exe";
+        let win_msi_exe = r"C:\Users\dev\AppData\Local\Programs\pacgate\pacgate.exe";
+        ctx_cli.task_exe_path_override = Some(win_custom_exe.to_owned());
+
+        let env = MockEnv::new(true);
+        env.seed("Path", r"%USERPROFILE%\bin", EnvValueKind::ExpandSz);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl::with_ubuntu();
+        let probe = MockProbe(listening);
+        let resolved_3128 = resolve_policy(None, CliOverrides::default()).expect("3128");
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+
+        // 1. Initial CLI install in custom directory `Applications`.
+        let cli_opts = InstallCliOptions {
+            install_dir: Some(custom_dir.clone()),
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        assert_eq!(
+            run_install(
+                &cli_opts,
+                &resolved_3128,
+                "test-os",
+                &ctx_cli,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("initial CLI install"),
+            ExitCode::SUCCESS
+        );
+        let custom_dir_str = custom_dir.to_string_lossy().to_string();
+        let msi_dir_str = msi_dir.to_string_lossy().to_string();
+        let task_name = ctx_cli.task_name();
+        assert!(
+            env.get("Path")
+                .expect("Path")
+                .value
+                .contains(&custom_dir_str)
+        );
+        assert_eq!(sched.query_task(&task_name).expect("q"), TaskState::Running);
+
+        // Simulate real Windows manifest recording the valid Windows path of the custom CLI exe,
+        // verifying that rollback renders `prev.installed_exe` (not MSI's path) back into Task XML.
+        let mut seeded = super::load_manifest_if_exists(&ctx_cli.manifest_path())
+            .expect("read")
+            .expect("manifest");
+        seeded.installed_exe = win_custom_exe.to_owned();
+        super::persist_manifest(&ctx_cli.manifest_path(), &seeded).expect("seed win path");
+
+        // 2. MSI installs into `Programs\pacgate` and runs `install --in-place --rollback-on-failure`
+        //    with a port change and a WSL apply failure mid-migration.
+        *wsl.fail_apply_for.lock().expect("lock") = Some("Ubuntu-26.04".to_owned());
+        let mut ctx_msi = ctx_cli.clone();
+        ctx_msi.current_exe = msi_exe.clone();
+        ctx_msi.task_exe_path_override = Some(win_msi_exe.to_owned());
+        let msi_opts = InstallCliOptions {
+            in_place: true,
+            rollback_on_failure: true,
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let resolved_8118 = resolve_policy(
+            None,
+            CliOverrides {
+                listen_port: Some(8118),
+                ..CliOverrides::default()
+            },
+        )
+        .expect("8118");
+        let err = run_install(
+            &msi_opts,
+            &resolved_8118,
+            "test-os",
+            &ctx_msi,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &DummyPac,
+            DummyDns,
+            &DummyAuth,
+            &mut stdin,
+            &mut out,
+        )
+        .expect_err("WSL failure must abort MSI migration");
+        assert!(matches!(err, SetupError::WslFailure(_)));
+
+        // Original custom CLI installation state must be completely restored and running again!
+        let restored_path = env.get("Path").expect("restored Path").value;
+        assert!(restored_path.contains(&custom_dir_str));
+        assert!(!restored_path.contains(&msi_dir_str));
+        assert_eq!(
+            env.get("HTTP_PROXY").expect("HTTP_PROXY").value,
+            "http://127.0.0.1:3128"
+        );
+        assert_eq!(
+            env.get("HTTPS_PROXY").expect("HTTPS_PROXY").value,
+            "http://127.0.0.1:3128"
+        );
+        let manifest = super::load_manifest_if_exists(&ctx_msi.manifest_path())
+            .expect("read")
+            .expect("manifest");
+        assert_eq!(manifest.installed_exe, win_custom_exe);
+        assert_eq!(manifest.port, 3128);
+        assert_eq!(
+            manifest.path_added_dir.as_deref(),
+            Some(custom_dir_str.as_str())
+        );
+        assert!(manifest.pending_path_added_dirs.is_empty());
+        assert_eq!(sched.query_task(&task_name).expect("q"), TaskState::Running);
+        let restored_xml = sched.last_xml.lock().expect("xml").clone().expect("xml");
+        assert!(restored_xml.contains(win_custom_exe));
+        assert!(!restored_xml.contains(win_msi_exe));
+        assert!(!restored_xml.contains("--port 8118"));
+    }
+
+    #[test]
+    fn same_path_msi_upgrade_failure_restores_state_and_leaves_task_stopped_for_msi_rollback() {
+        let tmp = TempTestDir::new("msi_same_path_rollback");
+        let mut ctx = make_ctx(&tmp.0);
+        let default_exe = ctx.default_install_dir.join("pacgate.exe");
+        fs::create_dir_all(&ctx.default_install_dir).expect("mkdir");
+        fs::write(&default_exe, b"MZ-V1").expect("write v1");
+        ctx.current_exe = default_exe.clone();
+
+        let env = MockEnv::new(false);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl::with_ubuntu();
+        let probe = MockProbe(listening);
+        let resolved_3128 = resolve_policy(None, CliOverrides::default()).expect("3128");
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+
+        let opts = InstallCliOptions {
+            in_place: true,
+            rollback_on_failure: true,
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        assert_eq!(
+            run_install(
+                &opts,
+                &resolved_3128,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("v1 install"),
+            ExitCode::SUCCESS
+        );
+
+        // Failed upgrade at the SAME executable path leaves task stopped (Ready) so MSI
+        // InstallFiles + RemoveExistingProducts rollback can swap the old binary back cleanly,
+        // before RollbackRestartPacgate starts it again.
+        *wsl.fail_apply_for.lock().expect("lock") = Some("Ubuntu-26.04".to_owned());
+        let resolved_8118 = resolve_policy(
+            None,
+            CliOverrides {
+                listen_port: Some(8118),
+                ..CliOverrides::default()
+            },
+        )
+        .expect("8118");
+        assert!(
+            run_install(
+                &opts,
+                &resolved_8118,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            env.get("HTTP_PROXY").expect("HTTP_PROXY").value,
+            "http://127.0.0.1:3128"
+        );
+        assert_eq!(
+            sched.query_task(&ctx.task_name()).expect("q"),
+            TaskState::Ready
+        );
+        let manifest = super::load_manifest_if_exists(&ctx.manifest_path())
+            .expect("read")
+            .expect("manifest");
+        assert_eq!(manifest.port, 3128);
+    }
+
+    #[test]
+    fn fresh_install_rollback_on_failure_cleans_up_host_state_and_manifest() {
+        let tmp = TempTestDir::new("msi_fresh_rollback");
+        let mut ctx = make_ctx(&tmp.0);
+        let default_exe = ctx.default_install_dir.join("pacgate.exe");
+        fs::create_dir_all(&ctx.default_install_dir).expect("mkdir");
+        fs::write(&default_exe, b"MZ-FRESH").expect("write fresh");
+        ctx.current_exe = default_exe;
+
+        let env = MockEnv::new(true);
+        env.seed("Path", r"%USERPROFILE%\bin", EnvValueKind::ExpandSz);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl::with_ubuntu();
+        *wsl.fail_apply_for.lock().expect("lock") = Some("Ubuntu-26.04".to_owned());
+        let probe = MockProbe(listening);
+        let resolved = resolve_policy(None, CliOverrides::default()).expect("3128");
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+
+        let opts = InstallCliOptions {
+            in_place: true,
+            rollback_on_failure: true,
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let err = run_install(
+            &opts, &resolved, "test-os", &ctx, &env, &sched, &wsl, &probe, &DummyPac, DummyDns,
+            &DummyAuth, &mut stdin, &mut out,
+        )
+        .expect_err("WSL failure must abort fresh install");
+        assert!(matches!(err, SetupError::WslFailure(_)));
+
+        assert_eq!(
+            sched.query_task(&ctx.task_name()).expect("q"),
+            TaskState::NotInstalled
+        );
+        assert_eq!(env.get("Path").expect("Path").value, r"%USERPROFILE%\bin");
+        assert!(env.get("HTTP_PROXY").is_none());
+        assert!(env.get("HTTPS_PROXY").is_none());
+        assert!(env.get("NO_PROXY").is_none());
+        assert!(!ctx.wslconfig_path().exists());
+        assert!(!ctx.manifest_path().exists());
     }
 }

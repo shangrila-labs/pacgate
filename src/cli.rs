@@ -23,6 +23,7 @@ pub struct InstallCliOptions {
     pub install_dir: Option<PathBuf>,
     pub in_place: bool,
     pub start_only: bool,
+    pub rollback_on_failure: bool,
     pub no_path: bool,
     pub no_env: bool,
     pub no_wsl: bool,
@@ -111,6 +112,7 @@ INSTALL OPTIONS (`pacgate install`):\n\
         --install-dir <DIR>         Target directory (default: %LOCALAPPDATA%\\Programs\\pacgate)\n\
         --in-place                  Register current executable without copying\n\
         --start-only                Start an existing stopped logon task and exit\n\
+        --rollback-on-failure       Restore prior managed state if a migration/upgrade fails\n\
     -p, --port <1..65535>           Loopback proxy port (subject to HKLM GPO locks)\n\
         --no-path                   Do not add install directory to Windows User PATH\n\
         --no-env                    Do not set HKCU\\Environment proxy variables\n\
@@ -294,6 +296,11 @@ fn parse_install_args(items: &[String]) -> Result<ParsedCli, String> {
         }
         if arg == "--start-only" {
             opts.start_only = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if arg == "--rollback-on-failure" {
+            opts.rollback_on_failure = true;
             i = i.saturating_add(1);
             continue;
         }
@@ -658,6 +665,7 @@ mod tests {
                 install_dir: Some(PathBuf::from(r"C:\Users\dev\Applications")),
                 in_place: false,
                 start_only: false,
+                rollback_on_failure: false,
                 no_path: true,
                 no_env: false,
                 no_wsl: false,
@@ -677,6 +685,27 @@ mod tests {
             RunMode::Install(InstallCliOptions {
                 start_only: true,
                 yes: true,
+                ..InstallCliOptions::default()
+            })
+        );
+
+        let msi_install = parse_args([
+            "install",
+            "--in-place",
+            "--rollback-on-failure",
+            "--yes",
+            "--no-restart-wsl",
+            "--skip-diagnose",
+        ])
+        .expect("msi install");
+        assert_eq!(
+            msi_install.mode,
+            RunMode::Install(InstallCliOptions {
+                in_place: true,
+                rollback_on_failure: true,
+                yes: true,
+                no_restart_wsl: true,
+                skip_diagnose: true,
                 ..InstallCliOptions::default()
             })
         );

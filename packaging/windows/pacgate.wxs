@@ -103,11 +103,13 @@
       Impersonate="yes"
       Return="ignore" />
 
-    <!-- Configure Scheduled Task, HKCU\Environment, and WSL2 non-interactively after files land. -->
+    <!-- Configure Scheduled Task, HKCU\Environment, and WSL2 non-interactively after files land.
+         Transactional failure rollback restores prior CLI/MSI task, PATH, env, .wslconfig, WSL
+         distros, and install-state.ini cleanly if an upgrade or CLI-to-MSI migration fails. -->
     <CustomAction
       Id="RunPacgateInstall"
       FileRef="PacgateExe"
-      ExeCommand="install --in-place --yes --no-restart-wsl --skip-diagnose"
+      ExeCommand="install --in-place --rollback-on-failure --yes --no-restart-wsl --skip-diagnose"
       Execute="deferred"
       Impersonate="yes"
       Return="check" />
