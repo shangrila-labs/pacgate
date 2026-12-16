@@ -321,6 +321,7 @@ pub enum SetupError {
     TaskSchedulerFailure(String),
     WslFailure(String),
     BinaryInUse(String),
+    PortInUse(u16),
     Io(String),
 }
 
@@ -341,6 +342,10 @@ impl fmt::Display for SetupError {
             Self::TaskSchedulerFailure(msg) => write!(f, "task scheduler failure: {msg}"),
             Self::WslFailure(msg) => write!(f, "WSL configuration failure: {msg}"),
             Self::BinaryInUse(msg) => write!(f, "target binary is currently in use: {msg}"),
+            Self::PortInUse(port) => write!(
+                f,
+                "127.0.0.1:{port} is already in use by another process; stop that process or choose another port with --port <N>"
+            ),
             Self::Io(msg) => write!(f, "setup I/O error: {msg}"),
         }
     }

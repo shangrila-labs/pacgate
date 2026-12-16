@@ -140,14 +140,61 @@ impl SetupContext {
     pub fn wslconfig_backup_path(&self) -> PathBuf {
         self.user_profile_dir.join(WSLCONFIG_BACKUP_FILENAME)
     }
+
+    /// Derives a collision-free, per-user Windows Scheduled Task name (`pacgate-<user>-<hash16>`)
+    /// so multiple Windows accounts on the same workstation never collide in Task Scheduler's
+    /// machine-wide task namespace.
+    #[must_use]
+    pub fn task_name(&self) -> String {
+        task_name_for_user(&self.task_user_id)
+    }
 }
 
-/// Probe interface checking whether `pacgate` is accepting TCP connections on `127.0.0.1:<port>`.
+/// Derives a deterministic, Task-Scheduler-safe, per-user task name from a Windows user ID
+/// (e.g. `DOMAIN\alice` -> `pacgate-alice-<16-hex-fnv1a64>`).
+///
+/// Output contains only ASCII lowercase alphanumerics, `-`, and `_` (safe for `schtasks /TN`),
+/// is case-insensitive with respect to `user_id`, and disambiguates users across domains or
+/// punctuation-only username differences.
+#[must_use]
+pub fn task_name_for_user(user_id: &str) -> String {
+    let norm = user_id.trim().to_ascii_lowercase();
+    // 64-bit FNV-1a hash over normalized domain\user string.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in norm.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    let raw_user = norm.rsplit('\\').next().unwrap_or(&norm);
+    let mut slug = String::with_capacity(24);
+    for ch in raw_user.chars() {
+        if slug.len() >= 24 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            slug.push(ch);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches(|c| c == '-' || c == '_');
+    let slug = if slug.is_empty() { "user" } else { slug };
+    format!("{DEFAULT_TASK_NAME}-{slug}-{hash:016x}")
+}
+
+/// Probe interface checking whether `pacgate` is accepting TCP connections on `127.0.0.1:<port>`
+/// and whether a port is free to bind before mutating proxy settings.
 pub trait LoopbackProbe {
     fn is_listening(&self, port: u16) -> bool;
+
+    /// Returns `true` when `127.0.0.1:<port>` is free to bind (no unrelated listener present).
+    fn is_port_available(&self, port: u16) -> bool {
+        !self.is_listening(port)
+    }
 }
 
-/// Real loopback TCP connect probe (`127.0.0.1:<port>`, 300ms timeout).
+/// Real loopback TCP connect and bind-availability probe (`127.0.0.1:<port>`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TcpLoopbackProbe;
 
@@ -155,6 +202,14 @@ impl LoopbackProbe for TcpLoopbackProbe {
     fn is_listening(&self, port: u16) -> bool {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+    }
+
+    fn is_port_available(&self, port: u16) -> bool {
+        if self.is_listening(port) {
+            return false;
+        }
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        std::net::TcpListener::bind(addr).is_ok()
     }
 }
 
@@ -203,10 +258,11 @@ where
     }
 
     // Validate Task XML early before making any host mutation.
+    let task_name = ctx.task_name();
     let task_xml = render_scheduled_task_xml(&ctx.task_user_id, task_exe_str, port)?;
 
     let existing_manifest = load_manifest_if_exists(&ctx.manifest_path())?;
-    let existing_task = scheduler.query_task(DEFAULT_TASK_NAME)?;
+    let existing_task = scheduler.query_task(&task_name)?;
 
     // Snapshot current User env vars before any change.
     let cur_path_entry = env_store.get_var("Path")?;
@@ -281,6 +337,12 @@ where
         if !locked.is_empty() {
             let _ = writeln!(out, "  HKLM policy locks: {}", locked.join(", "));
         }
+        if existing_task == TaskState::NotInstalled && !probe.is_port_available(port) {
+            let _ = writeln!(
+                out,
+                "  [WARN] 127.0.0.1:{port} is already in use by another process; install will fail unless that process stops or --port <N> is changed"
+            );
+        }
         if will_copy_binary {
             let _ = writeln!(
                 out,
@@ -292,7 +354,7 @@ where
         }
         let _ = writeln!(
             out,
-            "  [PLAN] Register and start logon Scheduled Task '{DEFAULT_TASK_NAME}' (current state: {existing_task:?})"
+            "  [PLAN] Register and start logon Scheduled Task '{task_name}' (current state: {existing_task:?})"
         );
         if opts.no_path {
             let _ = writeln!(out, "  [PLAN] Skip User PATH update (--no-path)");
@@ -376,6 +438,7 @@ where
         port,
         managed_proxy_ports: Vec::new(),
         path_added_dir: None,
+        pending_path_added_dir: None,
         env_managed: false,
         orig_http_proxy: None,
         orig_http_proxy_kind: None,
@@ -389,13 +452,22 @@ where
     });
     let prev_port = existing_manifest.as_ref().map_or(port, |m| m.port);
 
-    // 1. Stop existing task before swapping binary or updating task XML.
+    // 1. Stop existing task before checking port availability, swapping binary, or updating XML.
     if existing_task != TaskState::NotInstalled {
-        let _ = writeln!(out, "[1/6] Stopping existing '{DEFAULT_TASK_NAME}' task...");
-        let _ = scheduler.stop_task(DEFAULT_TASK_NAME);
+        let _ = writeln!(out, "[1/6] Stopping existing '{task_name}' task...");
+        let _ = scheduler.stop_task(&task_name);
         wait_for_port_stopped(probe, prev_port, Duration::from_secs(3));
     } else {
-        let _ = writeln!(out, "[1/6] No prior '{DEFAULT_TASK_NAME}' task running.");
+        let _ = writeln!(out, "[1/6] No prior '{task_name}' task running.");
+    }
+
+    // Reject an occupied target port BEFORE modifying binaries, tasks, env vars, or WSL distros
+    // so an unrelated listener can never be mistaken for a healthy pacgate daemon.
+    if !probe.is_port_available(port) {
+        if existing_task == TaskState::Running && prev_port != port {
+            let _ = scheduler.start_task(&task_name);
+        }
+        return Err(SetupError::PortInUse(port));
     }
 
     // 2. Stage & atomically install binary (unless --in-place or already running from target).
@@ -411,10 +483,10 @@ where
     // 3. Register and start per-user headless Scheduled Task.
     let _ = writeln!(
         out,
-        "[3/6] Registering and starting per-user headless logon task '{DEFAULT_TASK_NAME}'..."
+        "[3/6] Registering and starting per-user headless logon task '{task_name}'..."
     );
-    scheduler.create_task_from_xml(DEFAULT_TASK_NAME, &task_xml)?;
-    scheduler.start_task(DEFAULT_TASK_NAME)?;
+    scheduler.create_task_from_xml(&task_name, &task_xml)?;
+    scheduler.start_task(&task_name)?;
 
     // 4. Update HKCU\Environment (User PATH + HTTP_PROXY/HTTPS_PROXY/NO_PROXY) + broadcast.
     let mut env_changed = false;
@@ -428,17 +500,29 @@ where
             .as_ref()
             .map_or(EnvValueKind::ExpandSz, |e| e.kind);
 
-        // If upgrading to a different install directory, remove the previous pacgate PATH entry
-        // so upgrades never leave stale directories behind.
-        let moved_install_dir = working_manifest
-            .path_added_dir
-            .as_deref()
-            .is_some_and(|prev_dir| !prev_dir.eq_ignore_ascii_case(install_dir_str));
-        if moved_install_dir && let Some(ref prev_dir) = working_manifest.path_added_dir {
-            let cleaned = remove_windows_path(&working_path_val, prev_dir);
+        // If upgrading to a different install directory (or recovering from an interrupted move),
+        // remove stale pacgate PATH entries while retaining recovery metadata until the write lands.
+        let mut stale_dirs: Vec<String> = Vec::new();
+        if let Some(ref prev_dir) = working_manifest.path_added_dir
+            && !prev_dir.eq_ignore_ascii_case(install_dir_str)
+        {
+            stale_dirs.push(prev_dir.clone());
+        }
+        if let Some(ref pending_dir) = working_manifest.pending_path_added_dir
+            && !pending_dir.eq_ignore_ascii_case(install_dir_str)
+            && !stale_dirs
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(pending_dir))
+        {
+            stale_dirs.push(pending_dir.clone());
+        }
+        let moved_install_dir = !stale_dirs.is_empty();
+        let mut removed_stale_path = false;
+        for stale in &stale_dirs {
+            let cleaned = remove_windows_path(&working_path_val, stale);
             if cleaned != working_path_val {
                 working_path_val = cleaned;
-                env_changed = true;
+                removed_stale_path = true;
             }
         }
 
@@ -450,13 +534,13 @@ where
             },
             install_dir_str,
         );
-        if added || env_changed {
+        if added || removed_stale_path {
+            // Retain the old `path_added_dir` AND record the new directory in
+            // `pending_path_added_dir` BEFORE mutating `HKCU\Environment\Path`, so a failed write
+            // never loses track of the previous directory.
             if added {
-                working_manifest.path_added_dir = Some(install_dir_str.to_owned());
-            } else if moved_install_dir {
-                working_manifest.path_added_dir = None;
+                working_manifest.pending_path_added_dir = Some(install_dir_str.to_owned());
             }
-            // Checkpoint PATH recovery metadata BEFORE mutating HKCU\Environment\Path.
             persist_manifest(&ctx.manifest_path(), &working_manifest)?;
             env_store.set_var(
                 "Path",
@@ -465,6 +549,14 @@ where
                     kind: path_kind,
                 },
             )?;
+            // PATH write succeeded: commit the new managed directory and clear pending state.
+            if added {
+                working_manifest.path_added_dir = Some(install_dir_str.to_owned());
+            } else if moved_install_dir {
+                working_manifest.path_added_dir = None;
+            }
+            working_manifest.pending_path_added_dir = None;
+            persist_manifest(&ctx.manifest_path(), &working_manifest)?;
             env_changed = true;
         }
     }
@@ -704,6 +796,7 @@ where
     In: BufRead,
     Out: Write,
 {
+    let task_name = ctx.task_name();
     let existing_manifest = load_manifest_if_exists(&ctx.manifest_path())?;
     let port = existing_manifest
         .as_ref()
@@ -713,16 +806,16 @@ where
         if opts.dry_run {
             let _ = writeln!(
                 out,
-                "[PLAN] Stop Scheduled Task '{DEFAULT_TASK_NAME}' and wait for 127.0.0.1:{port} to close"
+                "[PLAN] Stop Scheduled Task '{task_name}' and wait for 127.0.0.1:{port} to close"
             );
             return Ok(ExitCode::SUCCESS);
         }
-        let state = scheduler.query_task(DEFAULT_TASK_NAME)?;
+        let state = scheduler.query_task(&task_name)?;
         if state != TaskState::NotInstalled {
-            let _ = scheduler.stop_task(DEFAULT_TASK_NAME);
+            let _ = scheduler.stop_task(&task_name);
             wait_for_port_stopped(probe, port, Duration::from_secs(3));
         }
-        let _ = writeln!(out, "Stopped '{DEFAULT_TASK_NAME}' (if running).");
+        let _ = writeln!(out, "Stopped '{task_name}' (if running).");
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -731,10 +824,7 @@ where
             out,
             "=== pacgate uninstall --dry-run (no changes applied) ==="
         );
-        let _ = writeln!(
-            out,
-            "  [PLAN] Stop and delete Scheduled Task '{DEFAULT_TASK_NAME}'"
-        );
+        let _ = writeln!(out, "  [PLAN] Stop and delete Scheduled Task '{task_name}'");
         if let Some(ref manifest) = existing_manifest {
             if manifest.env_managed {
                 let _ = writeln!(
@@ -744,6 +834,12 @@ where
             }
             if let Some(ref dir) = manifest.path_added_dir {
                 let _ = writeln!(out, "  [PLAN] Remove '{dir}' from Windows User PATH");
+            }
+            if let Some(ref dir) = manifest.pending_path_added_dir {
+                let _ = writeln!(
+                    out,
+                    "  [PLAN] Remove pending '{dir}' from Windows User PATH"
+                );
             }
             if !opts.no_wsl {
                 if manifest.wslconfig_managed {
@@ -784,14 +880,14 @@ where
     let _ = writeln!(out, "=== Uninstalling pacgate ===");
 
     // 1. Stop and delete Scheduled Task (idempotent if already removed).
-    let task_state = scheduler.query_task(DEFAULT_TASK_NAME)?;
+    let task_state = scheduler.query_task(&task_name)?;
     if task_state != TaskState::NotInstalled {
-        let _ = scheduler.stop_task(DEFAULT_TASK_NAME);
+        let _ = scheduler.stop_task(&task_name);
         wait_for_port_stopped(probe, port, Duration::from_secs(3));
-        scheduler.delete_task(DEFAULT_TASK_NAME)?;
-        let _ = writeln!(out, "[1/5] Stopped and removed task '{DEFAULT_TASK_NAME}'.");
+        scheduler.delete_task(&task_name)?;
+        let _ = writeln!(out, "[1/5] Stopped and removed task '{task_name}'.");
     } else {
-        let _ = writeln!(out, "[1/5] Task '{DEFAULT_TASK_NAME}' is not registered.");
+        let _ = writeln!(out, "[1/5] Task '{task_name}' is not registered.");
     }
 
     let Some(manifest) = existing_manifest else {
@@ -856,10 +952,24 @@ where
         }
     }
 
-    if let Some(ref added_dir) = manifest.path_added_dir
+    let mut path_dirs_to_remove: Vec<&str> = Vec::new();
+    if let Some(ref dir) = manifest.path_added_dir {
+        path_dirs_to_remove.push(dir.as_str());
+    }
+    if let Some(ref dir) = manifest.pending_path_added_dir
+        && !path_dirs_to_remove
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(dir))
+    {
+        path_dirs_to_remove.push(dir.as_str());
+    }
+    if !path_dirs_to_remove.is_empty()
         && let Some(cur_path) = env_store.get_var("Path")?
     {
-        let updated = remove_windows_path(&cur_path.value, added_dir);
+        let mut updated = cur_path.value.clone();
+        for dir in path_dirs_to_remove {
+            updated = remove_windows_path(&updated, dir);
+        }
         if updated != cur_path.value {
             if updated.is_empty() {
                 env_store.delete_var("Path")?;
@@ -970,6 +1080,7 @@ where
         port: manifest.port,
         managed_proxy_ports: Vec::new(),
         path_added_dir: None,
+        pending_path_added_dir: None,
         env_managed: false,
         orig_http_proxy: None,
         orig_http_proxy_kind: None,
@@ -1056,6 +1167,7 @@ where
     P: LoopbackProbe,
     Out: Write,
 {
+    let task_name = ctx.task_name();
     let manifest = load_manifest_if_exists(&ctx.manifest_path())?;
     let port = if resolved.locked.listen_port || cli_port_override.is_some() {
         resolved.config.port
@@ -1113,14 +1225,14 @@ where
     }
 
     // 2. Scheduled Task
-    let task_state = scheduler.query_task(DEFAULT_TASK_NAME)?;
+    let task_state = scheduler.query_task(&task_name)?;
     let task_ok = matches!(task_state, TaskState::Running | TaskState::Ready);
     if !task_ok {
         healthy = false;
     }
     let _ = writeln!(
         out,
-        "  [{}] Scheduled Task '{DEFAULT_TASK_NAME}': {task_state:?}",
+        "  [{}] Scheduled Task '{task_name}': {task_state:?}",
         if task_ok { "OK" } else { "WARN" }
     );
 
@@ -2272,7 +2384,7 @@ mod tests {
     }
 
     struct MockScheduler {
-        state: Mutex<TaskState>,
+        tasks: Mutex<HashMap<String, TaskState>>,
         last_xml: Mutex<Option<String>>,
         listening_flag: std::sync::Arc<AtomicBool>,
     }
@@ -2280,7 +2392,7 @@ mod tests {
     impl MockScheduler {
         fn new(listening_flag: std::sync::Arc<AtomicBool>) -> Self {
             Self {
-                state: Mutex::new(TaskState::NotInstalled),
+                tasks: Mutex::new(HashMap::new()),
                 last_xml: Mutex::new(None),
                 listening_flag,
             }
@@ -2288,34 +2400,51 @@ mod tests {
     }
 
     impl TaskScheduler for MockScheduler {
-        fn query_task(&self, _name: &str) -> Result<TaskState, SetupError> {
-            Ok(self.state.lock().expect("lock").clone())
+        fn query_task(&self, name: &str) -> Result<TaskState, SetupError> {
+            Ok(self
+                .tasks
+                .lock()
+                .expect("lock")
+                .get(&name.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or(TaskState::NotInstalled))
         }
 
-        fn create_task_from_xml(&self, _name: &str, xml: &str) -> Result<(), SetupError> {
+        fn create_task_from_xml(&self, name: &str, xml: &str) -> Result<(), SetupError> {
             *self.last_xml.lock().expect("lock") = Some(xml.to_owned());
-            *self.state.lock().expect("lock") = TaskState::Ready;
+            self.tasks
+                .lock()
+                .expect("lock")
+                .insert(name.to_ascii_lowercase(), TaskState::Ready);
             Ok(())
         }
 
-        fn start_task(&self, _name: &str) -> Result<(), SetupError> {
-            *self.state.lock().expect("lock") = TaskState::Running;
+        fn start_task(&self, name: &str) -> Result<(), SetupError> {
+            self.tasks
+                .lock()
+                .expect("lock")
+                .insert(name.to_ascii_lowercase(), TaskState::Running);
             self.listening_flag.store(true, Ordering::SeqCst);
             Ok(())
         }
 
-        fn stop_task(&self, _name: &str) -> Result<(), SetupError> {
-            let mut s = self.state.lock().expect("lock");
-            if *s == TaskState::Running {
+        fn stop_task(&self, name: &str) -> Result<(), SetupError> {
+            let mut tasks = self.tasks.lock().expect("lock");
+            if let Some(s) = tasks.get_mut(&name.to_ascii_lowercase())
+                && *s == TaskState::Running
+            {
                 *s = TaskState::Ready;
             }
-            self.listening_flag.store(false, Ordering::SeqCst);
+            let any_running = tasks.values().any(|s| *s == TaskState::Running);
+            self.listening_flag.store(any_running, Ordering::SeqCst);
             Ok(())
         }
 
-        fn delete_task(&self, _name: &str) -> Result<(), SetupError> {
-            *self.state.lock().expect("lock") = TaskState::NotInstalled;
-            self.listening_flag.store(false, Ordering::SeqCst);
+        fn delete_task(&self, name: &str) -> Result<(), SetupError> {
+            let mut tasks = self.tasks.lock().expect("lock");
+            tasks.remove(&name.to_ascii_lowercase());
+            let any_running = tasks.values().any(|s| *s == TaskState::Running);
+            self.listening_flag.store(any_running, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -2535,7 +2664,7 @@ mod tests {
         assert!(!ctx.wslconfig_path().exists());
         assert_eq!(env.broadcasts.load(Ordering::SeqCst), 0);
         assert_eq!(
-            sched.query_task("pacgate").expect("query"),
+            sched.query_task(&ctx.task_name()).expect("query"),
             TaskState::NotInstalled
         );
         assert!(wsl.configured_ports.lock().expect("lock").is_empty());
@@ -2721,7 +2850,7 @@ mod tests {
         assert!(!installed_bin.exists());
         assert!(!ctx.manifest_path().exists());
         assert_eq!(
-            sched.query_task("pacgate").expect("query"),
+            sched.query_task(&ctx.task_name()).expect("query"),
             TaskState::NotInstalled
         );
         let reverted_http = env.get("HTTP_PROXY").expect("orig HTTP_PROXY restored");
@@ -2788,7 +2917,7 @@ mod tests {
         assert!(matches!(err, SetupError::InvalidInstallDir(_)));
 
         // --stop-only stops a running task without removing anything else.
-        *sched.state.lock().expect("lock") = TaskState::Running;
+        sched.start_task(&ctx.task_name()).expect("seed running");
         let stop_opts = UninstallCliOptions {
             stop_only: true,
             yes: true,
@@ -2799,7 +2928,10 @@ mod tests {
         )
         .expect("stop-only");
         assert_eq!(rc, ExitCode::SUCCESS);
-        assert_eq!(sched.query_task("pacgate").expect("q"), TaskState::Ready);
+        assert_eq!(
+            sched.query_task(&ctx.task_name()).expect("q"),
+            TaskState::Ready
+        );
         assert!(!listening.load(Ordering::SeqCst));
     }
 
@@ -3633,9 +3765,7 @@ mod tests {
         assert!(!ctx.manifest_path().exists());
         assert_eq!(env.get("HTTP_PROXY"), None);
         assert_eq!(
-            sched
-                .query_task(pacgate_core::setup::DEFAULT_TASK_NAME)
-                .expect("q"),
+            sched.query_task(&ctx.task_name()).expect("q"),
             TaskState::NotInstalled
         );
 
@@ -3671,5 +3801,319 @@ mod tests {
         );
         assert!(!ctx.default_install_dir.join("pacgate.exe").exists());
         assert!(!ctx.manifest_path().exists());
+    }
+
+    #[test]
+    fn failed_path_migration_retains_previous_directory_for_uninstall_and_retry() {
+        let tmp = TempTestDir::new("pathmove");
+        let ctx = make_ctx(&tmp.0);
+        let dir_a = tmp.0.join("dir_a");
+        let dir_b = tmp.0.join("dir_b");
+        let env = MockEnv::new(false);
+        env.seed("Path", r"%USERPROFILE%\bin", EnvValueKind::ExpandSz);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl {
+            available: false,
+            ..MockWsl::with_ubuntu()
+        };
+        let probe = MockProbe(listening);
+        let resolved = resolve_policy(None, CliOverrides::default()).expect("policy");
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+
+        // 1. Initial install into dir_a.
+        let opts_a = InstallCliOptions {
+            install_dir: Some(dir_a.clone()),
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        assert_eq!(
+            run_install(
+                &opts_a, &resolved, "test-os", &ctx, &env, &sched, &wsl, &probe, &DummyPac,
+                DummyDns, &DummyAuth, &mut stdin, &mut out,
+            )
+            .expect("install dir_a"),
+            ExitCode::SUCCESS
+        );
+        let dir_a_str = dir_a.to_string_lossy().to_string();
+        let dir_b_str = dir_b.to_string_lossy().to_string();
+        assert!(env.get("Path").expect("Path").value.contains(&dir_a_str));
+
+        // 2. Move install dir to dir_b with injected Path write failure: PATH still has dir_a,
+        //    and manifest MUST retain dir_a alongside pending dir_b.
+        *env.fail_set_for.lock().expect("lock") = Some("Path".to_owned());
+        let opts_b = InstallCliOptions {
+            install_dir: Some(dir_b.clone()),
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let err = run_install(
+            &opts_b, &resolved, "test-os", &ctx, &env, &sched, &wsl, &probe, &DummyPac, DummyDns,
+            &DummyAuth, &mut stdin, &mut out,
+        )
+        .expect_err("injected Path write failure");
+        assert!(matches!(err, SetupError::EnvStoreFailure(_)));
+        assert!(env.get("Path").expect("Path").value.contains(&dir_a_str));
+        assert!(!env.get("Path").expect("Path").value.contains(&dir_b_str));
+
+        // 3. Clear fault and uninstall: old dir_a MUST be cleanly removed from PATH!
+        *env.fail_set_for.lock().expect("lock") = None;
+        let uninst = UninstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            ..UninstallCliOptions::default()
+        };
+        assert_eq!(
+            run_uninstall(
+                &uninst, &resolved, &ctx, &env, &sched, &wsl, &probe, &mut stdin, &mut out,
+            )
+            .expect("uninstall after failed path migration"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(env.get("Path").expect("Path").value, r"%USERPROFILE%\bin");
+    }
+
+    #[test]
+    fn occupied_port_is_rejected_before_mutating_host_state() {
+        struct AlwaysOccupiedProbe;
+        impl LoopbackProbe for AlwaysOccupiedProbe {
+            fn is_listening(&self, _port: u16) -> bool {
+                true
+            }
+        }
+
+        let tmp = TempTestDir::new("portbusy");
+        let ctx = make_ctx(&tmp.0);
+        let env = MockEnv::new(true);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(listening);
+        let wsl = MockWsl::with_ubuntu();
+        let resolved = resolve_policy(None, CliOverrides::default()).expect("policy");
+        let opts = InstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+
+        let err = run_install(
+            &opts,
+            &resolved,
+            "test-os",
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &AlwaysOccupiedProbe,
+            &DummyPac,
+            DummyDns,
+            &DummyAuth,
+            &mut stdin,
+            &mut out,
+        )
+        .expect_err("occupied port must be rejected");
+        assert_eq!(err, SetupError::PortInUse(3128));
+        assert!(!ctx.default_install_dir.join("pacgate.exe").exists());
+        assert!(!ctx.manifest_path().exists());
+        assert_eq!(env.get("HTTP_PROXY"), None);
+        assert!(wsl.configured_ports.lock().expect("lock").is_empty());
+        assert_eq!(
+            sched.query_task(&ctx.task_name()).expect("q"),
+            TaskState::NotInstalled
+        );
+    }
+
+    #[test]
+    fn per_user_task_names_isolate_multiple_windows_accounts() {
+        use super::task_name_for_user;
+        // Case-insensitive equivalence, cross-domain & punctuation disambiguation, safe charset.
+        assert_eq!(
+            task_name_for_user(r"SOLANO\Larias-Adc"),
+            task_name_for_user(r"solano\larias-adc")
+        );
+        assert_ne!(
+            task_name_for_user(r"CORP1\alice"),
+            task_name_for_user(r"CORP2\alice")
+        );
+        assert_ne!(
+            task_name_for_user(r"CORP\alice.smith"),
+            task_name_for_user(r"CORP\alice_smith")
+        );
+        for name in [
+            task_name_for_user(r"SOLANO\larias-adc"),
+            task_name_for_user(r"CORP\alice.smith"),
+            task_name_for_user("   "),
+        ] {
+            assert!(name.starts_with("pacgate-"));
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            );
+        }
+
+        // Two Windows accounts sharing one host Task Scheduler do not overwrite each other.
+        struct PerPortProbe {
+            occupied: std::sync::Arc<Mutex<std::collections::HashSet<u16>>>,
+            started: std::sync::Arc<AtomicBool>,
+        }
+        impl LoopbackProbe for PerPortProbe {
+            fn is_listening(&self, port: u16) -> bool {
+                self.started.load(Ordering::SeqCst)
+                    || self.occupied.lock().expect("lock").contains(&port)
+            }
+
+            fn is_port_available(&self, port: u16) -> bool {
+                !self.occupied.lock().expect("lock").contains(&port)
+            }
+        }
+
+        let tmp_alice = TempTestDir::new("user_alice");
+        let tmp_bob = TempTestDir::new("user_bob");
+        let mut ctx_alice = make_ctx(&tmp_alice.0);
+        ctx_alice.task_user_id = r"CORP\alice".to_owned();
+        let mut ctx_bob = make_ctx(&tmp_bob.0);
+        ctx_bob.task_user_id = r"CORP\bob".to_owned();
+        assert_ne!(ctx_alice.task_name(), ctx_bob.task_name());
+
+        let started = std::sync::Arc::new(AtomicBool::new(false));
+        let shared_sched = MockScheduler::new(std::sync::Arc::clone(&started));
+        let occupied = std::sync::Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let probe = PerPortProbe {
+            occupied: std::sync::Arc::clone(&occupied),
+            started: std::sync::Arc::clone(&started),
+        };
+        let env_alice = MockEnv::new(false);
+        let env_bob = MockEnv::new(false);
+        let wsl = MockWsl {
+            available: false,
+            ..MockWsl::with_ubuntu()
+        };
+        let opts = InstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            skip_diagnose: true,
+            ..InstallCliOptions::default()
+        };
+        let resolved_alice = resolve_policy(None, CliOverrides::default()).expect("3128");
+        let resolved_bob = resolve_policy(
+            None,
+            CliOverrides {
+                listen_port: Some(3129),
+                ..CliOverrides::default()
+            },
+        )
+        .expect("3129");
+        let mut stdin = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+
+        assert_eq!(
+            run_install(
+                &opts,
+                &resolved_alice,
+                "test-os",
+                &ctx_alice,
+                &env_alice,
+                &shared_sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("install alice"),
+            ExitCode::SUCCESS
+        );
+        occupied.lock().expect("lock").insert(3128);
+
+        // Bob cannot hijack Alice's occupied port 3128, but succeeds cleanly on port 3129.
+        assert_eq!(
+            run_install(
+                &opts,
+                &resolved_alice,
+                "test-os",
+                &ctx_bob,
+                &env_bob,
+                &shared_sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect_err("bob must be rejected on alice's occupied port"),
+            SetupError::PortInUse(3128)
+        );
+        assert_eq!(
+            run_install(
+                &opts,
+                &resolved_bob,
+                "test-os",
+                &ctx_bob,
+                &env_bob,
+                &shared_sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("install bob"),
+            ExitCode::SUCCESS
+        );
+        occupied.lock().expect("lock").insert(3129);
+
+        assert_eq!(
+            shared_sched.query_task(&ctx_alice.task_name()).expect("a"),
+            TaskState::Running
+        );
+        assert_eq!(
+            shared_sched.query_task(&ctx_bob.task_name()).expect("b"),
+            TaskState::Running
+        );
+
+        // Uninstalling Alice deletes only Alice's task; Bob's task remains untouched.
+        occupied.lock().expect("lock").remove(&3128);
+        started.store(false, Ordering::SeqCst);
+        let uninst = UninstallCliOptions {
+            yes: true,
+            no_restart_wsl: true,
+            ..UninstallCliOptions::default()
+        };
+        assert_eq!(
+            run_uninstall(
+                &uninst,
+                &resolved_alice,
+                &ctx_alice,
+                &env_alice,
+                &shared_sched,
+                &wsl,
+                &probe,
+                &mut stdin,
+                &mut out,
+            )
+            .expect("uninstall alice"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            shared_sched.query_task(&ctx_alice.task_name()).expect("a"),
+            TaskState::NotInstalled
+        );
+        assert_eq!(
+            shared_sched.query_task(&ctx_bob.task_name()).expect("b"),
+            TaskState::Running
+        );
     }
 }
