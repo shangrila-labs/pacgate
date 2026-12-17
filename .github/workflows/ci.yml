@@ -101,6 +101,7 @@ jobs:
           $bundleDir = Join-Path (Resolve-Path dist).Path "bundle test"
           if (Test-Path $bundleDir) { Remove-Item -Recurse -Force $bundleDir }
           Expand-Archive -Path $zipPath -DestinationPath $bundleDir
+          if (-not (Test-Path "$bundleDir\NOTICE")) { throw "Missing NOTICE in extracted ZIP bundle" }
           & "$bundleDir\install.cmd" --dry-run
           if ($LASTEXITCODE -ne 0) { throw "install.cmd --dry-run failed with $LASTEXITCODE" }
           & "$bundleDir\uninstall.cmd" --dry-run
@@ -137,6 +138,7 @@ jobs:
             -d "Version=$ver" `
             -d "ExePath=target\release\pacgate.exe" `
             -d "LicensePath=LICENSE" `
+            -d "NoticePath=NOTICE" `
             -d "SbomPath=dist\pacgate.cdx.json" `
             -o $msiPath
 
@@ -161,11 +163,13 @@ jobs:
             throw "msiexec /i failed with exit code $($p.ExitCode)"
           }
 
-          # 2. Verify installed binary, HKCU\Environment, Scheduled Task, and live `pacgate status`
+          # 2. Verify installed binary, NOTICE, HKCU\Environment, Scheduled Task, and live `pacgate status`
           $installedDir = Join-Path $env:LOCALAPPDATA "Programs\pacgate"
           $installedExe = Join-Path $installedDir "pacgate.exe"
+          $installedNotice = Join-Path $installedDir "NOTICE"
           $manifestPath = Join-Path $env:LOCALAPPDATA "pacgate\install-state.ini"
           if (-not (Test-Path $installedExe)) { throw "Missing installed binary: $installedExe" }
+          if (-not (Test-Path $installedNotice)) { throw "Missing installed NOTICE: $installedNotice" }
           if (-not (Test-Path $manifestPath)) { throw "Missing install manifest: $manifestPath" }
 
           $httpProxy = [Environment]::GetEnvironmentVariable("HTTP_PROXY", "User")
@@ -197,6 +201,7 @@ jobs:
 
           # 4. Verify complete, clean revert
           if (Test-Path $installedExe) { throw "Installed binary still exists after MSI uninstall: $installedExe" }
+          if (Test-Path $installedNotice) { throw "Installed NOTICE still exists after MSI uninstall: $installedNotice" }
           if (Test-Path $manifestPath) { throw "Install manifest still exists after MSI uninstall: $manifestPath" }
           if ([Environment]::GetEnvironmentVariable("HTTP_PROXY", "User")) { throw "User HTTP_PROXY was not reverted" }
           if ([Environment]::GetEnvironmentVariable("HTTPS_PROXY", "User")) { throw "User HTTPS_PROXY was not reverted" }

@@ -242,6 +242,8 @@ class PackagingTests(unittest.TestCase):
                     str(sbom),
                     "--license",
                     str(REPO_ROOT / "LICENSE"),
+                    "--notice",
+                    str(REPO_ROOT / "NOTICE"),
                     "--packaging-dir",
                     str(REPO_ROOT / "packaging" / "windows"),
                     "--zip-out",
@@ -259,6 +261,8 @@ class PackagingTests(unittest.TestCase):
                     str(sbom),
                     "--license",
                     str(REPO_ROOT / "LICENSE"),
+                    "--notice",
+                    str(REPO_ROOT / "NOTICE"),
                     "--packaging-dir",
                     str(REPO_ROOT / "packaging" / "windows"),
                     "--zip-out",
@@ -274,6 +278,7 @@ class PackagingTests(unittest.TestCase):
                     zf.namelist(),
                     [
                         "LICENSE",
+                        "NOTICE",
                         "README.txt",
                         "SHA256SUMS.txt",
                         "install.cmd",
@@ -282,13 +287,16 @@ class PackagingTests(unittest.TestCase):
                         "uninstall.cmd",
                     ],
                 )
+                self.assertIn("Copyright 2026 Luis Arias", zf.read("NOTICE").decode("utf-8"))
                 for cmd_name in ("install.cmd", "uninstall.cmd", "README.txt"):
                     raw = zf.read(cmd_name)
                     self.assertIn(b"\r\n", raw)
                     self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
                 sums = zf.read("SHA256SUMS.txt")
                 self.assertNotIn(b"\r", sums)
-                self.assertIn("pacgate.exe", sums.decode("utf-8"))
+                sums_text = sums.decode("utf-8")
+                self.assertIn("pacgate.exe", sums_text)
+                self.assertIn("NOTICE", sums_text)
 
             # Tampering with pacgate.exe inside the archive must be caught by verify_zip_hashes.
             tampered = tmp_path / "tampered.zip"

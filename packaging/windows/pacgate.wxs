@@ -75,6 +75,7 @@
           Value="1"
           KeyPath="yes" />
         <File Id="LicenseFile" Source="$(var.LicensePath)" Name="LICENSE" />
+        <File Id="NoticeFile" Source="$(var.NoticePath)" Name="NOTICE" />
         <File Id="SbomFile" Source="$(var.SbomPath)" Name="pacgate.cdx.json" />
       </Component>
     </ComponentGroup>
