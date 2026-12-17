@@ -102,6 +102,7 @@ jobs:
           if (Test-Path $bundleDir) { Remove-Item -Recurse -Force $bundleDir }
           Expand-Archive -Path $zipPath -DestinationPath $bundleDir
           if (-not (Test-Path "$bundleDir\NOTICE")) { throw "Missing NOTICE in extracted ZIP bundle" }
+          if (-not (Select-String -Path "$bundleDir\NOTICE" -SimpleMatch -Quiet "Copyright 2026 Luis Arias")) { throw "Unexpected NOTICE content in ZIP bundle" }
           & "$bundleDir\install.cmd" --dry-run
           if ($LASTEXITCODE -ne 0) { throw "install.cmd --dry-run failed with $LASTEXITCODE" }
           & "$bundleDir\uninstall.cmd" --dry-run
@@ -170,6 +171,7 @@ jobs:
           $manifestPath = Join-Path $env:LOCALAPPDATA "pacgate\install-state.ini"
           if (-not (Test-Path $installedExe)) { throw "Missing installed binary: $installedExe" }
           if (-not (Test-Path $installedNotice)) { throw "Missing installed NOTICE: $installedNotice" }
+          if (-not (Select-String -Path $installedNotice -SimpleMatch -Quiet "Copyright 2026 Luis Arias")) { throw "Unexpected NOTICE content in MSI install" }
           if (-not (Test-Path $manifestPath)) { throw "Missing install manifest: $manifestPath" }
 
           $httpProxy = [Environment]::GetEnvironmentVariable("HTTP_PROXY", "User")
