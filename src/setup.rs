@@ -419,7 +419,7 @@ where
             } else {
                 let _ = writeln!(
                     out,
-                    "  [PLAN] WSL2 distros: configure /etc/environment, /etc/apt/apt.conf.d/99pacgate, /etc/systemd/system.conf.d/99-pacgate.conf in [{}]",
+                    "  [PLAN] WSL2 distros: configure /etc/environment, /etc/profile.d/99-pacgate.sh, /etc/apt/apt.conf.d/99pacgate, /etc/systemd/system.conf.d/99-pacgate.conf in [{}]",
                     target_distros.join(", ")
                 );
             }
