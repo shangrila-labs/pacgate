@@ -1075,7 +1075,7 @@ where
 
     let _ = writeln!(
         out,
-        "\nInstall complete. Open a new terminal or restart desktop apps (such as Antigravity) to pick up User environment variables."
+        "\nInstall complete. Open a new terminal or restart desktop apps to pick up User environment variables."
     );
     Ok(ExitCode::SUCCESS)
 }
