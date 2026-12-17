@@ -193,6 +193,11 @@ class ReleasePleaseConfigTests(unittest.TestCase):
         self.assertNotIn("bump-patch-for-minor-pre-major", cfg)
         self.assertNotIn("release-as", cfg)
         self.assertEqual(cfg["packages"]["."]["package-name"], "pacgate")
+        sections = {entry["type"]: entry for entry in cfg["changelog-sections"]}
+        self.assertIn("feat", sections)
+        self.assertIn("fix", sections)
+        self.assertIn("chore", sections)
+        self.assertFalse(sections["chore"].get("hidden", True))
 
     def test_semver_pre_major_calculations(self) -> None:
         """Verify expected SemVer transitions under default + bump-minor-pre-major."""
