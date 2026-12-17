@@ -28,4 +28,4 @@ Checking status & uninstalling
 - Clean removal:  double-click uninstall.cmd (or run `pacgate uninstall`)
 
 Documentation & source: https://github.com/shangrila-labs/pacgate
-License: Apache-2.0 (see LICENSE)
+License: Apache-2.0 (see LICENSE and NOTICE)

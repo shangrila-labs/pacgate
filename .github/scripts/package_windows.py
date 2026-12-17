@@ -39,12 +39,14 @@ def build_windows_zip(
     exe_path: Path,
     sbom_path: Path,
     license_path: Path,
+    notice_path: Path,
     packaging_dir: Path,
     zip_out: Path,
 ) -> Path:
     """Build a deterministic self-contained Windows .zip bundle with internal SHA256SUMS.txt."""
     source_files: dict[str, Path] = {
         "LICENSE": license_path,
+        "NOTICE": notice_path,
         "README.txt": packaging_dir / "README.txt",
         "install.cmd": packaging_dir / "install.cmd",
         "pacgate.cdx.json": sbom_path,
@@ -138,6 +140,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exe", type=Path, help="Path to compiled pacgate.exe")
     parser.add_argument("--sbom", type=Path, help="Path to CycloneDX pacgate.cdx.json")
     parser.add_argument("--license", type=Path, default=Path("LICENSE"))
+    parser.add_argument("--notice", type=Path, default=Path("NOTICE"))
     parser.add_argument("--packaging-dir", type=Path, default=Path("packaging/windows"))
     parser.add_argument("--zip-out", type=Path, help="Destination path for Windows .zip bundle")
     parser.add_argument(
@@ -167,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
             exe_path=args.exe,
             sbom_path=args.sbom,
             license_path=args.license,
+            notice_path=args.notice,
             packaging_dir=args.packaging_dir,
             zip_out=args.zip_out,
         )

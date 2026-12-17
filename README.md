@@ -107,4 +107,4 @@ pacgate.exe --allow-direct-off-vpn --log-stderr
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Licensed under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE)).

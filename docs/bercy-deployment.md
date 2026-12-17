@@ -215,6 +215,7 @@ wix.exe build packaging\windows\pacgate.wxs `
     -d "Version=$ver" `
     -d "ExePath=target\release\pacgate.exe" `
     -d "LicensePath=LICENSE" `
+    -d "NoticePath=NOTICE" `
     -d "SbomPath=dist\pacgate.cdx.json" `
     -o "dist\pacgate-$ver-x86_64.msi"
 

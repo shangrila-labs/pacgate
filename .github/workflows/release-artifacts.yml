@@ -49,6 +49,7 @@ jobs:
           python .github/scripts/package_windows.py `
             --exe target/release/pacgate.exe `
             --sbom $sbomDist `
+            --notice NOTICE `
             --zip-out $zipDist
 
           dotnet tool install --tool-path .wix wix --version 5.0.2
@@ -57,6 +58,7 @@ jobs:
             -d "Version=$ver" `
             -d "ExePath=target\release\pacgate.exe" `
             -d "LicensePath=LICENSE" `
+            -d "NoticePath=NOTICE" `
             -d "SbomPath=$sbomDist" `
             -o $msiDist
 
