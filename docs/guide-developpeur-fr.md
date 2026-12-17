@@ -60,7 +60,7 @@ L’installateur réalise ces cinq actions de façon réversible :
 - Créer et démarrer une tâche planifiée Windows propre à votre compte utilisateur (`pacgate-<identifiant>-<empreinte>`) qui lance `pacgate.exe` sans fenêtre à chaque ouverture de session
 - Déclarer de façon permanente les variables utilisateur Windows `HTTP_PROXY`, `HTTPS_PROXY` (`http://127.0.0.1:3128`) et `NO_PROXY` (`localhost,127.0.0.1,::1`)
 - Mettre à jour `%USERPROFILE%\.wslconfig` sans écraser vos réglages existants (en sélectionnant automatiquement `networkingMode=consomme` si IPv6 est désactivé sur Windows, avec `dnsTunneling=true` et `autoProxy=false`)
-- Configurer votre distribution Linux dans WSL2 en ajoutant un bloc géré `# BEGIN pacgate` / `# END pacgate` dans `/etc/environment` (sans modifier la variable `PATH` d’Ubuntu), ainsi que les fichiers dédiés `/etc/apt/apt.conf.d/99pacgate` et `/etc/systemd/system.conf.d/99-pacgate.conf`
+- Configurer votre distribution Linux dans WSL2 en ajoutant un bloc géré `# BEGIN pacgate` / `# END pacgate` dans `/etc/environment` (sans modifier la variable `PATH` d’Ubuntu), ainsi que les fichiers dédiés `/etc/profile.d/99-pacgate.sh`, `/etc/apt/apt.conf.d/99pacgate` et `/etc/systemd/system.conf.d/99-pacgate.conf`
 
 **Rôle de la variable `NO_PROXY` :** Certaines applications de bureau ouvrent votre navigateur pour une connexion [OAuth](https://oauth.net/2/) (protocole d’authentification par redirection locale) qui renvoie vers `http://127.0.0.1:<port>`. La variable `NO_PROXY` empêche ce retour local de passer par le proxy.
 

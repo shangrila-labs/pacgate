@@ -51,7 +51,7 @@ msiexec /x pacgate-<version>-x86_64.msi /qn /l*v "%TEMP%\pacgate-uninstall.log"
    - **Desktop app OAuth loopback compatibility:** Setting permanent User `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:3128` + `NO_PROXY=localhost,127.0.0.1,::1` lets desktop apps route HTTPS through `pacgate` while bypassing the proxy for local `http://127.0.0.1:<port>` OAuth browser callbacks.
 6. When WSL2 is installed:
    - Reads host `DisabledComponents` (`HKLM\...\Tcpip6\Parameters`) read-only and selects `networkingMode=consomme` automatically when IPv6 is disabled (creating a one-time `.wslconfig.pacgate-backup` and preserving all unrelated `[wsl2]` keys).
-   - Configures targeted Linux distros non-destructively: managed `# BEGIN pacgate` / `# END pacgate` block in `/etc/environment` (strictly preserving Ubuntu's `PATH`), `/etc/apt/apt.conf.d/99pacgate`, and `/etc/systemd/system.conf.d/99-pacgate.conf`.
+   - Configures targeted Linux distros non-destructively: managed `# BEGIN pacgate` / `# END pacgate` block in `/etc/environment` (strictly preserving Ubuntu's `PATH`), `/etc/profile.d/99-pacgate.sh` (for interactive WSL2 login shells that bypass PAM), `/etc/apt/apt.conf.d/99pacgate`, and `/etc/systemd/system.conf.d/99-pacgate.conf`.
 7. Saves secret-free reversible state to `%LOCALAPPDATA%\pacgate\install-state.ini`.
 
 Check health or cleanly revert at any time:
@@ -94,12 +94,21 @@ Restart WSL once (`wsl --shutdown`) after editing `.wslconfig`.
    no_proxy="localhost,127.0.0.1,::1"
    # END pacgate
    ```
-2. **`/etc/apt/apt.conf.d/99pacgate`:**
+2. **`/etc/profile.d/99-pacgate.sh`** (sourced by interactive WSL2 login shells, which do not run `pam_env`):
+   ```sh
+   export HTTP_PROXY="http://127.0.0.1:3128"
+   export HTTPS_PROXY="http://127.0.0.1:3128"
+   export http_proxy="http://127.0.0.1:3128"
+   export https_proxy="http://127.0.0.1:3128"
+   export NO_PROXY="localhost,127.0.0.1,::1"
+   export no_proxy="localhost,127.0.0.1,::1"
+   ```
+3. **`/etc/apt/apt.conf.d/99pacgate`:**
    ```apt
    Acquire::http::Proxy "http://127.0.0.1:3128";
    Acquire::https::Proxy "http://127.0.0.1:3128";
    ```
-3. **`/etc/systemd/system.conf.d/99-pacgate.conf`:**
+4. **`/etc/systemd/system.conf.d/99-pacgate.conf`:**
    ```ini
    [Manager]
    DefaultEnvironment="HTTP_PROXY=http://127.0.0.1:3128" "HTTPS_PROXY=http://127.0.0.1:3128" "NO_PROXY=localhost,127.0.0.1,::1"

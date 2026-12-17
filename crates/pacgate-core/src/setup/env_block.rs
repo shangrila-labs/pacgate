@@ -92,6 +92,19 @@ pub fn remove_etc_environment(existing: &str) -> Result<String, SetupError> {
     Ok(out)
 }
 
+/// Renders `/etc/profile.d/99-pacgate.sh` content for `port` so interactive WSL2 login shells
+/// (which launch via `wsl.exe` without PAM `pam_env`) export loopback proxy variables.
+pub fn render_profile_d_proxy_sh(port: u16) -> Result<String, SetupError> {
+    if port == 0 {
+        return Err(SetupError::InvalidPort(port));
+    }
+    let proxy = loopback_proxy_url(port);
+    let no_proxy = DEFAULT_NO_PROXY_ENTRIES.join(",");
+    Ok(format!(
+        "# Managed by pacgate install\nexport HTTP_PROXY=\"{proxy}\"\nexport HTTPS_PROXY=\"{proxy}\"\nexport http_proxy=\"{proxy}\"\nexport https_proxy=\"{proxy}\"\nexport NO_PROXY=\"{no_proxy}\"\nexport no_proxy=\"{no_proxy}\"\n"
+    ))
+}
+
 /// Renders `/etc/apt/apt.conf.d/99pacgate` content for `port`.
 pub fn render_apt_proxy_conf(port: u16) -> Result<String, SetupError> {
     if port == 0 {
@@ -117,8 +130,9 @@ pub fn render_systemd_proxy_conf(port: u16) -> Result<String, SetupError> {
 
 /// Static, zero-interpolation POSIX `sh` script piped to
 /// `wsl.exe -d <distro> -u root -- sh -s -- <port>` to configure `/etc/environment`,
-/// `/etc/apt/apt.conf.d/99pacgate`, and `/etc/systemd/system.conf.d/99-pacgate.conf`
-/// atomically without clobbering existing system `PATH` entries.
+/// `/etc/profile.d/99-pacgate.sh`, `/etc/apt/apt.conf.d/99pacgate`, and
+/// `/etc/systemd/system.conf.d/99-pacgate.conf` atomically without clobbering existing
+/// system `PATH` entries.
 #[must_use]
 pub const fn wsl_apply_script() -> &'static str {
     r#"set -eu
@@ -134,9 +148,10 @@ PROXY="http://127.0.0.1:${PORT}"
 NO_PROXY_VAL="localhost,127.0.0.1,::1"
 
 TMP_ENV=""
+TMP_PROF=""
 TMP_APT=""
 TMP_SD=""
-trap 'rm -f "$TMP_ENV" "$TMP_APT" "$TMP_SD"' EXIT
+trap 'rm -f "$TMP_ENV" "$TMP_PROF" "$TMP_APT" "$TMP_SD"' EXIT
 
 TMP_ENV="$(mktemp /etc/.pacgate-env.XXXXXX)"
 if [ -f /etc/environment ]; then
@@ -171,6 +186,22 @@ EOF
 chmod 0644 "$TMP_ENV"
 mv -f "$TMP_ENV" /etc/environment
 TMP_ENV=""
+
+if [ -d /etc/profile.d ]; then
+  TMP_PROF="$(mktemp /etc/profile.d/.99-pacgate.XXXXXX)"
+  cat > "$TMP_PROF" <<EOF
+# Managed by pacgate install
+export HTTP_PROXY="${PROXY}"
+export HTTPS_PROXY="${PROXY}"
+export http_proxy="${PROXY}"
+export https_proxy="${PROXY}"
+export NO_PROXY="${NO_PROXY_VAL}"
+export no_proxy="${NO_PROXY_VAL}"
+EOF
+  chmod 0644 "$TMP_PROF"
+  mv -f "$TMP_PROF" /etc/profile.d/99-pacgate.sh
+  TMP_PROF=""
+fi
 
 if [ -d /etc/apt/apt.conf.d ]; then
   TMP_APT="$(mktemp /etc/apt/apt.conf.d/.99pacgate.XXXXXX)"
@@ -228,15 +259,17 @@ if [ -f /etc/environment ]; then
   mv -f "$TMP_ENV" /etc/environment
   TMP_ENV=""
 fi
-rm -f /etc/apt/apt.conf.d/99pacgate /etc/systemd/system.conf.d/99-pacgate.conf
+rm -f /etc/profile.d/99-pacgate.sh /etc/apt/apt.conf.d/99pacgate /etc/systemd/system.conf.d/99-pacgate.conf
 "#
 }
 
 /// Static POSIX `sh` script piped to `wsl.exe -d <distro> -u root -- sh -s -- <port>`
 /// that exits `0` iff `/etc/environment` has a well-formed `# BEGIN pacgate`..`# END pacgate`
 /// block with active, unshadowed `HTTP_PROXY`/`HTTPS_PROXY`/`http_proxy`/`https_proxy`
-/// assignments pointing at `<port>` and (when `apt.conf.d` exists) `/etc/apt/apt.conf.d/99pacgate`
-/// has active uncommented `Acquire::http::Proxy` and `Acquire::https::Proxy` lines for `<port>`.
+/// assignments pointing at `<port>`, (when `/etc/profile.d` exists) `/etc/profile.d/99-pacgate.sh`
+/// exports active, unshadowed `HTTP_PROXY`/`HTTPS_PROXY`/`http_proxy`/`https_proxy` values for
+/// `<port>`, and (when `/etc/apt/apt.conf.d` exists) `/etc/apt/apt.conf.d/99pacgate` has active
+/// uncommented `Acquire::http::Proxy` and `Acquire::https::Proxy` lines for `<port>`.
 #[must_use]
 pub const fn wsl_check_script() -> &'static str {
     r#"set -eu
@@ -288,6 +321,55 @@ awk -v proxy="$PROXY" '
     if (eff_HTTP != want || eff_HTTPS != want || eff_http != want || eff_https != want) { exit 1 }
   }
 ' /etc/environment || exit 1
+
+if [ -d /etc/profile.d ]; then
+  [ -f /etc/profile.d/99-pacgate.sh ] || exit 1
+  awk -v proxy="$PROXY" '
+    BEGIN { eff_HTTP = ""; eff_HTTPS = ""; eff_http = ""; eff_https = "" }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*(#|$)/ { next }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line ~ /^unset[[:space:]]+/) {
+        sub(/^unset[[:space:]]+/, "", line)
+        n = split(line, toks, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) {
+          if (toks[i] == "HTTP_PROXY")  eff_HTTP = ""
+          if (toks[i] == "HTTPS_PROXY") eff_HTTPS = ""
+          if (toks[i] == "http_proxy")  eff_http = ""
+          if (toks[i] == "https_proxy") eff_https = ""
+        }
+        next
+      }
+      is_export = 0
+      if (line ~ /^export[[:space:]]+/) {
+        is_export = 1
+        sub(/^export[[:space:]]+/, "", line)
+      }
+      eq = index(line, "=")
+      if (eq == 0) { next }
+      k = substr(line, 1, eq - 1)
+      v = substr(line, eq + 1)
+      if (is_export) {
+        if (k == "HTTP_PROXY")  eff_HTTP = v
+        if (k == "HTTPS_PROXY") eff_HTTPS = v
+        if (k == "http_proxy")  eff_http = v
+        if (k == "https_proxy") eff_https = v
+      } else {
+        if (k == "HTTP_PROXY"  && eff_HTTP != "")  eff_HTTP = v
+        if (k == "HTTPS_PROXY" && eff_HTTPS != "") eff_HTTPS = v
+        if (k == "http_proxy"  && eff_http != "")  eff_http = v
+        if (k == "https_proxy" && eff_https != "") eff_https = v
+      }
+    }
+    END {
+      want = "\"" proxy "\""
+      if (eff_HTTP != want || eff_HTTPS != want || eff_http != want || eff_https != want) { exit 1 }
+    }
+  ' /etc/profile.d/99-pacgate.sh || exit 1
+fi
 
 if [ -d /etc/apt/apt.conf.d ]; then
   [ -f /etc/apt/apt.conf.d/99pacgate ] || exit 1
@@ -564,9 +646,9 @@ mod tests {
     use super::{
         WslDistroInfo, WslDistroTarget, apply_etc_environment, is_internal_wsl_distro,
         merge_no_proxy, merge_windows_path, parse_wsl_list_verbose, remove_etc_environment,
-        remove_windows_path, render_apt_proxy_conf, render_systemd_proxy_conf, revert_no_proxy,
-        select_target_wsl_distros, validate_wsl_distro_name, wsl_apply_script, wsl_check_script,
-        wsl_remove_script,
+        remove_windows_path, render_apt_proxy_conf, render_profile_d_proxy_sh,
+        render_systemd_proxy_conf, revert_no_proxy, select_target_wsl_distros,
+        validate_wsl_distro_name, wsl_apply_script, wsl_check_script, wsl_remove_script,
     };
 
     #[test]
@@ -678,6 +760,11 @@ mod tests {
 
     #[test]
     fn renders_drop_ins_and_static_wsl_scripts() {
+        let prof = render_profile_d_proxy_sh(3128).expect("profile.d");
+        assert!(prof.contains("export HTTP_PROXY=\"http://127.0.0.1:3128\""));
+        assert!(prof.contains("export NO_PROXY=\"localhost,127.0.0.1,::1\""));
+        assert!(render_profile_d_proxy_sh(0).is_err());
+
         let apt = render_apt_proxy_conf(3128).expect("apt");
         assert!(apt.contains("Acquire::http::Proxy \"http://127.0.0.1:3128\";"));
         assert!(render_apt_proxy_conf(0).is_err());
@@ -687,8 +774,13 @@ mod tests {
         assert!(sd.contains("HTTP_PROXY=http://127.0.0.1:3128"));
 
         assert!(wsl_apply_script().contains("# BEGIN pacgate"));
-        assert!(wsl_remove_script().contains("rm -f /etc/apt/apt.conf.d/99pacgate"));
-        assert!(wsl_check_script().contains("\"HTTP_PROXY\""));
+        assert!(wsl_apply_script().contains("/etc/profile.d/99-pacgate.sh"));
+        assert!(
+            wsl_remove_script().contains(
+                "rm -f /etc/profile.d/99-pacgate.sh /etc/apt/apt.conf.d/99pacgate /etc/systemd/system.conf.d/99-pacgate.conf"
+            )
+        );
+        assert!(wsl_check_script().contains("/etc/profile.d/99-pacgate.sh"));
 
         #[cfg(unix)]
         {
@@ -710,21 +802,30 @@ mod tests {
                 assert!(status.success(), "POSIX sh -n failed for WSL script");
             }
 
-            // Execute the real wsl_check_script logic against isolated temporary fixtures.
+            // Execute the real wsl_apply_script, wsl_check_script, and wsl_remove_script
+            // against isolated temporary `/etc` fixtures.
             let tmp_root =
                 std::env::temp_dir().join(format!("pacgate-wsl-check-test-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&tmp_root);
             let etc_dir = tmp_root.join("etc");
+            let profile_dir = etc_dir.join("profile.d");
             let apt_dir = etc_dir.join("apt").join("apt.conf.d");
+            let systemd_dir = etc_dir.join("systemd");
+            std::fs::create_dir_all(&profile_dir).expect("mkdir profile.d");
             std::fs::create_dir_all(&apt_dir).expect("mkdir apt");
-            let script = wsl_check_script().replace("/etc", &etc_dir.to_string_lossy());
+            std::fs::create_dir_all(&systemd_dir).expect("mkdir systemd");
+            let etc_str = etc_dir.to_string_lossy().to_string();
+            let apply_script = wsl_apply_script().replace("/etc", &etc_str);
+            let check_script = wsl_check_script().replace("/etc", &etc_str);
+            let remove_script = wsl_remove_script().replace("/etc", &etc_str);
 
-            let run_check = |port: &str| -> bool {
-                let mut child = Command::new("sh")
-                    .args(["-s", "--", port])
-                    .stdin(Stdio::piped())
-                    .spawn()
-                    .expect("spawn sh");
+            let run_script = |script: &str, port: Option<&str>| -> bool {
+                let mut cmd = Command::new("sh");
+                cmd.arg("-s");
+                if let Some(p) = port {
+                    cmd.args(["--", p]);
+                }
+                let mut child = cmd.stdin(Stdio::piped()).spawn().expect("spawn sh");
                 child
                     .stdin
                     .as_mut()
@@ -733,6 +834,72 @@ mod tests {
                     .expect("write");
                 child.wait().expect("wait").success()
             };
+
+            // 0. Full apply -> check -> source profile.d -> remove round-trip.
+            let orig_env = "PATH=\"/usr/local/bin:/usr/bin:/bin\"\n";
+            std::fs::write(etc_dir.join("environment"), orig_env).expect("seed env");
+            assert!(run_script(&apply_script, Some("3128")), "apply must pass");
+            assert!(run_script(&check_script, Some("3128")), "check must pass");
+            assert!(!run_script(&check_script, Some("8118")), "wrong port fails");
+
+            // Sourcing 99-pacgate.sh in a POSIX shell must export all 6 proxy variables.
+            let sourced = Command::new("sh")
+                .args([
+                    "-c",
+                    ". \"$1\" && printf '%s|%s|%s|%s|%s|%s' \"$HTTP_PROXY\" \"$HTTPS_PROXY\" \"$http_proxy\" \"$https_proxy\" \"$NO_PROXY\" \"$no_proxy\"",
+                    "sh",
+                    profile_dir.join("99-pacgate.sh").to_str().expect("utf8"),
+                ])
+                .output()
+                .expect("source profile.d");
+            assert!(sourced.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&sourced.stdout),
+                "http://127.0.0.1:3128|http://127.0.0.1:3128|http://127.0.0.1:3128|http://127.0.0.1:3128|localhost,127.0.0.1,::1|localhost,127.0.0.1,::1"
+            );
+
+            // Missing /etc/profile.d/99-pacgate.sh (e.g. upgrade from v0.2.0) must FAIL check.
+            std::fs::remove_file(profile_dir.join("99-pacgate.sh")).expect("rm profile.d");
+            assert!(
+                !run_script(&check_script, Some("3128")),
+                "missing profile.d drop-in must fail check"
+            );
+
+            // Non-exported, unset, or shadowed profile.d lines must FAIL check.
+            std::fs::write(
+                profile_dir.join("99-pacgate.sh"),
+                "HTTP_PROXY=\"http://127.0.0.1:3128\"\nHTTPS_PROXY=\"http://127.0.0.1:3128\"\nhttp_proxy=\"http://127.0.0.1:3128\"\nhttps_proxy=\"http://127.0.0.1:3128\"\n",
+            )
+            .expect("write non-exported profile.d");
+            assert!(
+                !run_script(&check_script, Some("3128")),
+                "non-exported profile.d assignments must fail check"
+            );
+
+            std::fs::write(
+                profile_dir.join("99-pacgate.sh"),
+                format!("{prof}unset HTTPS_PROXY\n"),
+            )
+            .expect("write unset profile.d");
+            assert!(
+                !run_script(&check_script, Some("3128")),
+                "unset in profile.d must fail check"
+            );
+
+            std::fs::write(
+                profile_dir.join("99-pacgate.sh"),
+                format!("{prof}export HTTP_PROXY=\"http://override:8080\"\n"),
+            )
+            .expect("write shadowed profile.d");
+            assert!(
+                !run_script(&check_script, Some("3128")),
+                "shadowed export in profile.d must fail check"
+            );
+
+            // Restore valid profile.d, then test /etc/environment and APT failure cases.
+            std::fs::write(profile_dir.join("99-pacgate.sh"), &prof).expect("restore profile.d");
+            let valid_env = apply_etc_environment("PATH=\"/usr/bin\"\n", 3128).expect("env");
+            let valid_apt = render_apt_proxy_conf(3128).expect("apt");
 
             // 1. Commented-out localhost lines + active wrong proxy must FAIL.
             std::fs::write(
@@ -746,26 +913,23 @@ mod tests {
             )
             .expect("write commented apt");
             assert!(
-                !run_check("3128"),
+                !run_script(&check_script, Some("3128")),
                 "commented proxies must fail health check"
             );
 
             // 2. Valid managed /etc/environment but commented-out APT config must FAIL.
-            let valid_env = apply_etc_environment("PATH=\"/usr/bin\"\n", 3128).expect("env");
             std::fs::write(etc_dir.join("environment"), &valid_env).expect("write valid env");
             assert!(
-                !run_check("3128"),
+                !run_script(&check_script, Some("3128")),
                 "commented APT proxy must fail health check"
             );
 
-            // 3. Valid managed block + active APT lines must PASS.
-            let valid_apt = render_apt_proxy_conf(3128).expect("apt");
+            // 3. Valid managed block + profile.d + active APT lines must PASS.
             std::fs::write(apt_dir.join("99pacgate"), &valid_apt).expect("write valid apt");
             assert!(
-                run_check("3128"),
-                "valid managed block and apt config must pass"
+                run_script(&check_script, Some("3128")),
+                "valid managed block, profile.d, and apt config must pass"
             );
-            assert!(!run_check("8118"), "wrong port must fail health check");
 
             // 4. Valid managed block shadowed by a later active override must FAIL.
             std::fs::write(
@@ -773,7 +937,10 @@ mod tests {
                 format!("{valid_env}HTTP_PROXY=\"http://override:8080\"\n"),
             )
             .expect("write shadowed env");
-            assert!(!run_check("3128"), "shadowed proxy assignment must fail");
+            assert!(
+                !run_script(&check_script, Some("3128")),
+                "shadowed proxy assignment must fail"
+            );
 
             // 5. Valid /etc/environment + shadowed APT proxy override must FAIL.
             std::fs::write(etc_dir.join("environment"), &valid_env).expect("restore valid env");
@@ -782,7 +949,25 @@ mod tests {
                 format!("{valid_apt}Acquire::http::Proxy \"http://other:8080\";\n"),
             )
             .expect("write shadowed apt");
-            assert!(!run_check("3128"), "shadowed APT proxy override must fail");
+            assert!(
+                !run_script(&check_script, Some("3128")),
+                "shadowed APT proxy override must fail"
+            );
+
+            // 6. Remove script cleans all 3 drop-ins and restores /etc/environment cleanly.
+            assert!(run_script(&remove_script, None), "remove must pass");
+            assert!(!profile_dir.join("99-pacgate.sh").exists());
+            assert!(!apt_dir.join("99pacgate").exists());
+            assert!(
+                !systemd_dir
+                    .join("system.conf.d")
+                    .join("99-pacgate.conf")
+                    .exists()
+            );
+            assert_eq!(
+                std::fs::read_to_string(etc_dir.join("environment")).expect("read env"),
+                "PATH=\"/usr/bin\"\n"
+            );
 
             let _ = std::fs::remove_dir_all(&tmp_root);
         }

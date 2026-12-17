@@ -18,7 +18,7 @@ What install.cmd does:
 - Configures User HTTP_PROXY, HTTPS_PROXY, NO_PROXY, and User PATH.
 - When WSL2 is installed, updates %USERPROFILE%\.wslconfig non-destructively
   (selecting networkingMode=consomme automatically if host IPv6 is disabled)
-  and configures the default Linux distribution (/etc/environment, apt, systemd).
+  and configures the default Linux distribution (/etc/environment, profile.d, apt, systemd).
 - Saves reversible state to %LOCALAPPDATA%\pacgate\install-state.ini.
 
 Checking status & uninstalling
