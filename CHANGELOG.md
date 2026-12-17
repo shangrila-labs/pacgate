@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.1](https://github.com/shangrila-labs/pacgate/compare/pacgate-v0.2.0...pacgate-v0.2.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **installer:** streamline ZIP install flow and generalize desktop app messaging ([19ccf5e](https://github.com/shangrila-labs/pacgate/commit/19ccf5e487c63193c000d6477204912e6e2982fa))
+* **installer:** streamline ZIP install flow and generalize desktop app messaging ([2f6d710](https://github.com/shangrila-labs/pacgate/commit/2f6d710ff9b37610bc0aa0aca8c80fd51ab23742))
+* **wsl:** write /etc/profile.d/99-pacgate.sh for interactive WSL2 login shells ([85206ec](https://github.com/shangrila-labs/pacgate/commit/85206ec4f4fb6d149d4670784c5a49d4a4a36c06))
+* **wsl:** write /etc/profile.d/99-pacgate.sh for interactive WSL2 login shells ([3856592](https://github.com/shangrila-labs/pacgate/commit/3856592908bc14a0bfdca4d5e4d8889a2f231055))
+
 ## [0.2.0](https://github.com/shangrila-labs/pacgate/compare/pacgate-v0.1.1...pacgate-v0.2.0) (2026-12-16)
 
 

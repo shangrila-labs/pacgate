@@ -25,7 +25,7 @@ panic = "deny"
 
 [package]
 name = "pacgate"
-version = "0.2.0"
+version = "0.2.1"
 description = "Local Windows HTTP/HTTPS proxy with live WinHTTP PAC routing and Kerberos SSPI auth for WSL, PowerShell, and CLI tools."
 edition.workspace = true
 rust-version.workspace = true
