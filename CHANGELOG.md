@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.2](https://github.com/shangrila-labs/pacgate/compare/pacgate-v0.2.1...pacgate-v0.2.2) (2026-12-17)
+
+
+### Bug Fixes
+
+* **packaging:** bundle and verify Apache-2.0 NOTICE in Windows ZIP and MSI releases ([37f12db](https://github.com/shangrila-labs/pacgate/commit/37f12dba7cb6bf75fc90accebcae9dff5037007f))
+* **packaging:** bundle and verify Apache-2.0 NOTICE in Windows ZIP and MSI releases ([21e653f](https://github.com/shangrila-labs/pacgate/commit/21e653fe0ed90df4bff7d6fa0a44dba1f8022e2e))
+
+
+### Miscellaneous Chores
+
+* **license:** add Apache-2.0 NOTICE file and bundle in ZIP and MSI ([fdff144](https://github.com/shangrila-labs/pacgate/commit/fdff1447b14ced3fc781f1fd4e097b8c9588262c))
+* **license:** add Apache-2.0 NOTICE file and bundle in ZIP and MSI ([b1f8b62](https://github.com/shangrila-labs/pacgate/commit/b1f8b62233344aa1c6648c807bb94d8b487f2577))
+* **release:** trigger patch releases on chore commits ([6b5dc60](https://github.com/shangrila-labs/pacgate/commit/6b5dc60bd18dc998badb21bc31c4c023bf4ae0a2))
+* **release:** trigger patch releases on chore commits ([df1636a](https://github.com/shangrila-labs/pacgate/commit/df1636a9fb07954ebd2ca6a37882e00c29c4b6ee))
+
 ## [0.2.1](https://github.com/shangrila-labs/pacgate/compare/pacgate-v0.2.0...pacgate-v0.2.1) (2026-12-17)
 
 
