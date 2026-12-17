@@ -21,12 +21,11 @@ Release artifacts ship in two per-user formats (in addition to the standalone `.
 ### Option A — Self-Contained `.zip` Bundle (Pilot / Individual Developer)
 
 1. Download `pacgate-<version>-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt` from GitHub Releases (or internal mirror) and verify the archive SHA-256.
-2. Extract the archive and double-click **`install.cmd`** (zero PowerShell; immune to `ExecutionPolicy`).
-   - `install.cmd` verifies `pacgate.exe` against its bundled `SHA256SUMS.txt` via `%SystemRoot%\System32\certutil.exe` before execution.
-   - To install into a workstation-whitelisted user folder (such as `%USERPROFILE%\Applications`), pass:
-     ```cmd
-     install.cmd --install-dir "%USERPROFILE%\Applications"
-     ```
+2. Move `pacgate-<version>-x86_64-pc-windows-msvc.zip` out of `Downloads` into **`%USERPROFILE%\Applications`** (workstation Group Policy blocks executing scripts/binaries directly inside `Downloads`, whereas `%USERPROFILE%\Applications` and `%LOCALAPPDATA%\Programs\pacgate` are both permitted) and extract it there.
+3. Double-click **`install.cmd`** (zero PowerShell; immune to `ExecutionPolicy`; no flags required).
+   - `install.cmd` verifies `pacgate.exe` against its bundled `SHA256SUMS.txt` via `%SystemRoot%\System32\certutil.exe` and installs `pacgate.exe` into `%LOCALAPPDATA%\Programs\pacgate\pacgate.exe`.
+4. Delete the temporary `.zip` archive and extracted folder from `%USERPROFILE%\Applications` once installation completes (leaving zero duplicate `pacgate` folders in `Applications`).
+   - Only if a stricter workstation policy also restricts `%LOCALAPPDATA%\Programs`, pass `install.cmd --install-dir "%USERPROFILE%\Applications\pacgate"` and delete the extracted staging folder afterwards.
 
 ### Option B — Per-User WiX v5 `.msi` Installer (Ivanti EPM / Silent Rollout)
 
@@ -49,7 +48,7 @@ msiexec /x pacgate-<version>-x86_64.msi /qn /l*v "%TEMP%\pacgate-uninstall.log"
 3. Atomically installs `pacgate.exe` into `%LOCALAPPDATA%\Programs\pacgate\pacgate.exe` (or `--install-dir`).
 4. Registers and starts a least-privilege headless logon Scheduled Task (`conhost.exe --headless`, per-user task name `pacgate-<user>-<fnv1a64>` so multiple accounts on a shared workstation never collide).
 5. Updates `HKCU\Environment` permanently (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and User `Path` preserving `REG_EXPAND_SZ`) and broadcasts `WM_SETTINGCHANGE`.
-   - **Antigravity OAuth parity:** Setting permanent User `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:3128` + `NO_PROXY=localhost,127.0.0.1,::1` lets desktop apps (including Google Antigravity) route HTTPS through `pacgate` while bypassing the proxy for local `http://127.0.0.1:<port>` OAuth browser callbacks.
+   - **Desktop app OAuth loopback compatibility:** Setting permanent User `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:3128` + `NO_PROXY=localhost,127.0.0.1,::1` lets desktop apps route HTTPS through `pacgate` while bypassing the proxy for local `http://127.0.0.1:<port>` OAuth browser callbacks.
 6. When WSL2 is installed:
    - Reads host `DisabledComponents` (`HKLM\...\Tcpip6\Parameters`) read-only and selects `networkingMode=consomme` automatically when IPv6 is disabled (creating a one-time `.wslconfig.pacgate-backup` and preserving all unrelated `[wsl2]` keys).
    - Configures targeted Linux distros non-destructively: managed `# BEGIN pacgate` / `# END pacgate` block in `/etc/environment` (strictly preserving Ubuntu's `PATH`), `/etc/apt/apt.conf.d/99pacgate`, and `/etc/systemd/system.conf.d/99-pacgate.conf`.
@@ -237,7 +236,8 @@ Execute these checks on `DITP-346172` (on F5 VPN / Bercy Ethernet, then off-VPN)
    - ADER `.i2` destination → literal IPv4 proxy (`161.48.x.x`) marked `[literal IP — unauthenticated (no CNAME/Kerberos)]`.
    - `https://mel.finances.gouv.fr/` → `DIRECT`.
 3. **Workloads from WSL2 (`Ubuntu-26.04`), PowerShell, and Desktop Apps (on F5 VPN and Ethernet):**
-   - Verify: GitHub Release download (`>10 MiB`), `sudo apt update`, `uv`/`pip`, `npm`, `gh auth status`, OCI pulls (`ghcr.io`, `registry-1.docker.io`, `quay.io`, `mcr.microsoft.com`), `numerique.gouv.fr`, `DIRECT` internal `mel.finances.gouv.fr`, PowerShell `Invoke-WebRequest`, Google Antigravity OAuth sign-in, and outbound HTTPS from inside a running `/dev/kvm` microsandbox.
+   - Verify: GitHub Release download (`>10 MiB`), `sudo apt update`, `uv`/`pip`, `npm`, `gh auth status`, OCI pulls (`ghcr.io`, `registry-1.docker.io`, `quay.io`, `mcr.microsoft.com`), `numerique.gouv.fr`, `DIRECT` internal `mel.finances.gouv.fr`, PowerShell `Invoke-WebRequest`, desktop app OAuth browser callbacks (`NO_PROXY` loopback bypass), and outbound HTTPS from inside a running `/dev/kvm` microsandbox.
+   - If `sudo apt update` succeeds inside WSL2 while `curl` still returns `407`, check `~/.bashrc` / `~/.profile` for legacy manual `HTTP_PROXY`/`HTTPS_PROXY` exports overriding `/etc/environment`.
 4. **Off-VPN & live VPN transition (zero restarts):**
    - Disconnect F5 VPN while WSL2 and `pacgate.exe` remain running:
      - Default (`FailClosed`): WSL `curl` receives `503 Service Unavailable` with `X-Proxy-Error: pac-unreachable`.

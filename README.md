@@ -6,11 +6,11 @@ Local Windows HTTP/HTTPS forward proxy (`pacgate.exe`) with live Windows WinHTTP
 
 Download the latest release from [GitHub Releases](https://github.com/shangrila-labs/pacgate/releases):
 
-- **Self-contained `.zip` bundle (zero PowerShell):** Extract `pacgate-<version>-x86_64-pc-windows-msvc.zip` and double-click **`install.cmd`** (verifies `pacgate.exe` SHA-256 against `SHA256SUMS.txt` via `certutil.exe`, installs into `%LOCALAPPDATA%\Programs\pacgate`, registers a per-user headless logon Scheduled Task, sets User `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`/`PATH`, and configures WSL2 `.wslconfig` + Linux distros non-destructively).
+- **Self-contained `.zip` bundle (zero PowerShell):** If Group Policy / AppLocker blocks execution from `Downloads`, move `pacgate-<version>-x86_64-pc-windows-msvc.zip` into an allowed folder (such as `%USERPROFILE%\Applications`), extract it, and double-click **`install.cmd`** (verifies `pacgate.exe` SHA-256 against `SHA256SUMS.txt` via `certutil.exe`, installs into `%LOCALAPPDATA%\Programs\pacgate`, registers a per-user headless logon Scheduled Task, sets User `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`/`PATH`, and configures WSL2 `.wslconfig` + Linux distros non-destructively). Delete the `.zip` and extracted staging folder afterwards.
 - **Per-user `.msi` installer (interactive or silent):** Double-click `pacgate-<version>-x86_64.msi` or run `msiexec /i pacgate-<version>-x86_64.msi /qn`.
 - **Direct CLI install / status / uninstall:**
   ```powershell
-  # Install (or pass --install-dir "%USERPROFILE%\Applications", --port <N>, --dry-run)
+  # Install into %LOCALAPPDATA%\Programs\pacgate (optional: --install-dir <DIR>, --port <N>, --dry-run)
   .\pacgate.exe install
 
   # Verify binary, per-user Scheduled Task, listener, User env, and WSL2 health
