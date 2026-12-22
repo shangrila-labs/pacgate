@@ -103,10 +103,14 @@ jobs:
           Expand-Archive -Path $zipPath -DestinationPath $bundleDir
           if (-not (Test-Path "$bundleDir\NOTICE")) { throw "Missing NOTICE in extracted ZIP bundle" }
           if (-not (Select-String -Path "$bundleDir\NOTICE" -SimpleMatch -Quiet "Copyright 2026 Luis Arias")) { throw "Unexpected NOTICE content in ZIP bundle" }
-          & "$bundleDir\install.cmd" --dry-run
+          $installDryRunOut = (& "$bundleDir\install.cmd" --dry-run 2>&1 | Out-String)
+          Write-Host $installDryRunOut
           if ($LASTEXITCODE -ne 0) { throw "install.cmd --dry-run failed with $LASTEXITCODE" }
-          & "$bundleDir\uninstall.cmd" --dry-run
+          if ($installDryRunOut -match "REG QUERY|Invalid syntax") { throw "Unexpected REG QUERY error in install.cmd output" }
+          $uninstallDryRunOut = (& "$bundleDir\uninstall.cmd" --dry-run 2>&1 | Out-String)
+          Write-Host $uninstallDryRunOut
           if ($LASTEXITCODE -ne 0) { throw "uninstall.cmd --dry-run failed with $LASTEXITCODE" }
+          if ($uninstallDryRunOut -match "REG QUERY|Invalid syntax") { throw "Unexpected REG QUERY error in uninstall.cmd output" }
 
           # Live ZIP install -> status -> uninstall round-trip from a path containing spaces.
           & "$bundleDir\install.cmd" --yes --no-restart-wsl --skip-diagnose

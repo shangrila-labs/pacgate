@@ -3200,7 +3200,7 @@ fn persist_manifest(path: &Path, manifest: &InstallManifest) -> Result<(), Setup
     write_file_atomically(path, &serialized)
 }
 
-fn load_manifest_if_exists(path: &Path) -> Result<Option<InstallManifest>, SetupError> {
+pub(crate) fn load_manifest_if_exists(path: &Path) -> Result<Option<InstallManifest>, SetupError> {
     match read_optional_file(path)? {
         Some(raw) => Ok(Some(InstallManifest::parse(&raw)?)),
         None => Ok(None),

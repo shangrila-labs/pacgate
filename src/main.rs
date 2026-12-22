@@ -156,7 +156,8 @@ fn main() -> ExitCode {
     };
 
     let cli_port_override = parsed.overrides.listen_port;
-    let resolved = match resolve_policy(hklm, parsed.overrides) {
+    let cli_user_agent_override = parsed.overrides.user_agent_mode;
+    let mut resolved = match resolve_policy(hklm, parsed.overrides) {
         Ok(r) => r,
         Err(err) => {
             eprintln!("fatal: {err}");
@@ -173,6 +174,16 @@ fn main() -> ExitCode {
             return diagnose::run_check_url(url, &resolved, &pac, dns, &mut stdout);
         }
         RunMode::Diagnose(ref urls) => {
+            if let Ok(ctx) = SetupContext::from_host_env()
+                && let Ok(Some(manifest)) = setup::load_manifest_if_exists(&ctx.manifest_path())
+            {
+                diagnose::apply_installed_manifest_defaults(
+                    &mut resolved,
+                    &manifest,
+                    cli_port_override,
+                    cli_user_agent_override,
+                );
+            }
             let auth = WinSspiKerberosAuth::new();
             let mut stdout = io::stdout().lock();
             return diagnose::run_diagnose(
