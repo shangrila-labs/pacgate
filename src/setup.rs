@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pacgate_core::error::SetupError;
-use pacgate_core::policy::ResolvedPolicy;
+use pacgate_core::policy::{DEFAULT_CURL_USER_AGENT, ResolvedPolicy, UserAgentMode};
 use pacgate_core::setup::env_block::{
     merge_no_proxy, merge_windows_path, remove_windows_path, revert_no_proxy,
     select_target_wsl_distros,
@@ -310,11 +310,17 @@ where
         validate_windows_exe_path(target_exe_str)?;
     }
 
+    let existing_manifest = load_manifest_if_exists(&ctx.manifest_path())?;
+    let user_agent_mode = opts
+        .user_agent_mode
+        .or_else(|| existing_manifest.as_ref().map(|m| m.user_agent_mode))
+        .unwrap_or(resolved.config.user_agent_mode);
+
     // Validate Task XML early before making any host mutation.
     let task_name = ctx.task_name();
-    let task_xml = render_scheduled_task_xml(&ctx.task_user_id, task_exe_str, port)?;
+    let task_xml =
+        render_scheduled_task_xml(&ctx.task_user_id, task_exe_str, port, user_agent_mode)?;
 
-    let existing_manifest = load_manifest_if_exists(&ctx.manifest_path())?;
     let existing_task = scheduler.query_task(&task_name)?;
 
     // Snapshot current User env vars before any change.
@@ -395,6 +401,14 @@ where
             "=== pacgate install --dry-run (no changes applied) ==="
         );
         let _ = writeln!(out, "  Listen endpoint: 127.0.0.1:{port}");
+        let _ = writeln!(
+            out,
+            "  User-Agent mode: {}",
+            match user_agent_mode {
+                UserAgentMode::Forward => "forward".to_owned(),
+                UserAgentMode::Curl => format!("curl ({DEFAULT_CURL_USER_AGENT})"),
+            }
+        );
         let locked = resolved.locked.locked_names();
         if !locked.is_empty() {
             let _ = writeln!(out, "  HKLM policy locks: {}", locked.join(", "));
@@ -550,6 +564,7 @@ where
         schema: MANIFEST_SCHEMA_VERSION,
         installed_exe: target_exe_str.to_owned(),
         port,
+        user_agent_mode,
         managed_proxy_ports: Vec::new(),
         path_added_dir: None,
         pending_path_added_dirs: Vec::new(),
@@ -668,6 +683,8 @@ where
         }
         task_mutated = true;
         scheduler.create_task_from_xml(&task_name, &task_xml)?;
+        working_manifest.user_agent_mode = user_agent_mode;
+        persist_manifest(&ctx.manifest_path(), &working_manifest)?;
         scheduler.start_task(&task_name)?;
         if !opts.verbose {
             let label = match (is_upgrade, lang) {
@@ -1012,6 +1029,7 @@ where
 
         // 6. Final manifest checkpoint confirming complete state.
         working_manifest.port = port;
+        working_manifest.user_agent_mode = user_agent_mode;
         persist_manifest(&ctx.manifest_path(), &working_manifest)?;
         if opts.verbose {
             let _ = writeln!(
@@ -1044,8 +1062,12 @@ where
                                     .as_deref()
                                     .unwrap_or(prev.installed_exe.as_str())
                             };
-                        match render_scheduled_task_xml(&ctx.task_user_id, prev_task_exe, prev.port)
-                        {
+                        match render_scheduled_task_xml(
+                            &ctx.task_user_id,
+                            prev_task_exe,
+                            prev.port,
+                            prev.user_agent_mode,
+                        ) {
                             Ok(prev_xml) => {
                                 if scheduler
                                     .create_task_from_xml(&task_name, &prev_xml)
@@ -1231,6 +1253,7 @@ where
                             schema: MANIFEST_SCHEMA_VERSION,
                             installed_exe: target_exe_str.to_owned(),
                             port,
+                            user_agent_mode: UserAgentMode::Forward,
                             managed_proxy_ports: Vec::new(),
                             path_added_dir: None,
                             pending_path_added_dirs: Vec::new(),
@@ -2167,6 +2190,7 @@ where
         schema: MANIFEST_SCHEMA_VERSION,
         installed_exe: manifest.installed_exe.clone(),
         port: manifest.port,
+        user_agent_mode: manifest.user_agent_mode,
         managed_proxy_ports: Vec::new(),
         path_added_dir: None,
         pending_path_added_dirs: Vec::new(),
@@ -2359,6 +2383,9 @@ where
     } else {
         manifest.as_ref().map_or(resolved.config.port, |m| m.port)
     };
+    let user_agent_mode = manifest
+        .as_ref()
+        .map_or(resolved.config.user_agent_mode, |m| m.user_agent_mode);
     let expected_proxy = loopback_proxy_url(port);
     let mut healthy = true;
     let ver = env!("CARGO_PKG_VERSION");
@@ -2416,8 +2443,9 @@ where
         let locked = resolved.locked.locked_names();
         let _ = writeln!(
             out,
-            "  Policy: listen=127.0.0.1:{port}, off_vpn={}, hklm_locks={}",
+            "  Policy: listen=127.0.0.1:{port}, off_vpn={}, user_agent={}, hklm_locks={}",
             resolved.config.off_vpn_policy.as_str(),
+            user_agent_mode.as_str(),
             if locked.is_empty() {
                 "none".to_owned()
             } else {
@@ -6877,5 +6905,241 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn install_persists_preserves_rolls_back_and_clears_curl_user_agent_mode() {
+        use pacgate_core::policy::UserAgentMode;
+        use pacgate_core::setup::manifest::InstallManifest;
+
+        let tmp = TempTestDir::new("user_agent_lifecycle");
+        let mut ctx = make_ctx(&tmp.0);
+        let exe = tmp.0.join("pacgate.exe");
+        fs::write(&exe, b"MZ-TEST").expect("write");
+        ctx.current_exe = exe;
+
+        let env = MockEnv::new(false);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl::with_ubuntu();
+        let probe = MockProbe(listening);
+        let resolved_default = resolve_policy(None, CliOverrides::default()).expect("default");
+        let resolved_curl = resolve_policy(
+            None,
+            CliOverrides {
+                user_agent_mode: Some(UserAgentMode::Curl),
+                ..CliOverrides::default()
+            },
+        )
+        .expect("curl");
+        let mut stdin = Cursor::new(Vec::new());
+
+        // 1. Dry-run reports curl mode without mutating state.
+        let mut dry_out = Vec::new();
+        assert_eq!(
+            super::run_install_with_ui(
+                &InstallCliOptions {
+                    user_agent_mode: Some(UserAgentMode::Curl),
+                    dry_run: true,
+                    yes: true,
+                    no_wsl: true,
+                    ..InstallCliOptions::default()
+                },
+                &resolved_curl,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                UiLang::En,
+                false,
+                &mut stdin,
+                &mut dry_out,
+            )
+            .expect("dry-run"),
+            ExitCode::SUCCESS
+        );
+        let dry_text = String::from_utf8(dry_out).expect("utf8");
+        assert!(dry_text.contains("User-Agent mode: curl (curl/8.14.1)"));
+        assert!(!ctx.manifest_path().exists());
+
+        // 2. Install with --user-agent curl wires Scheduled Task XML and saves manifest.
+        assert_eq!(
+            super::run_install_with_ui(
+                &InstallCliOptions {
+                    user_agent_mode: Some(UserAgentMode::Curl),
+                    yes: true,
+                    no_wsl: true,
+                    skip_diagnose: true,
+                    ..InstallCliOptions::default()
+                },
+                &resolved_curl,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                UiLang::En,
+                false,
+                &mut stdin,
+                &mut Vec::new(),
+            )
+            .expect("install curl"),
+            ExitCode::SUCCESS
+        );
+        assert!(
+            sched
+                .last_xml
+                .lock()
+                .expect("lock")
+                .as_deref()
+                .is_some_and(|xml| xml.contains("--user-agent curl</Arguments>"))
+        );
+        let manifest_raw = fs::read_to_string(ctx.manifest_path()).expect("read manifest");
+        assert!(manifest_raw.contains("user_agent_mode=curl\n"));
+
+        // 3. `pacgate status --verbose` reports user_agent=curl from manifest.
+        let mut status_out = Vec::new();
+        let _ = super::run_status_with_ui(
+            &resolved_default,
+            None,
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            true,
+            UiLang::En,
+            &mut status_out,
+        )
+        .expect("status");
+        let status_text = String::from_utf8(status_out).expect("utf8");
+        assert!(status_text.contains("user_agent=curl"));
+
+        // 4. Upgrade without --user-agent preserves curl mode (e.g. MSI upgrade).
+        assert_eq!(
+            super::run_install_with_ui(
+                &InstallCliOptions {
+                    yes: true,
+                    no_wsl: true,
+                    skip_diagnose: true,
+                    ..InstallCliOptions::default()
+                },
+                &resolved_default,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                UiLang::En,
+                false,
+                &mut stdin,
+                &mut Vec::new(),
+            )
+            .expect("upgrade without flag"),
+            ExitCode::SUCCESS
+        );
+        assert!(
+            sched
+                .last_xml
+                .lock()
+                .expect("lock")
+                .as_deref()
+                .is_some_and(|xml| xml.contains("--user-agent curl</Arguments>"))
+        );
+
+        // 5. Failed upgrade with --user-agent forward and --rollback-on-failure restores curl XML and manifest.
+        *wsl.fail_apply_for.lock().expect("lock") = Some("Ubuntu-26.04".to_owned());
+        let _ = super::run_install_with_ui(
+            &InstallCliOptions {
+                user_agent_mode: Some(UserAgentMode::Forward),
+                rollback_on_failure: true,
+                yes: true,
+                no_restart_wsl: true,
+                skip_diagnose: true,
+                ..InstallCliOptions::default()
+            },
+            &resolved_default,
+            "test-os",
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &DummyPac,
+            DummyDns,
+            &DummyAuth,
+            UiLang::En,
+            false,
+            &mut stdin,
+            &mut Vec::new(),
+        )
+        .expect_err("simulated WSL failure");
+        *wsl.fail_apply_for.lock().expect("lock") = None;
+        assert!(
+            sched
+                .last_xml
+                .lock()
+                .expect("lock")
+                .as_deref()
+                .is_some_and(|xml| xml.contains("--user-agent curl</Arguments>"))
+        );
+        let rolled_back_manifest =
+            InstallManifest::parse(&fs::read_to_string(ctx.manifest_path()).expect("read"))
+                .expect("parse");
+        assert_eq!(rolled_back_manifest.user_agent_mode, UserAgentMode::Curl);
+
+        // 6. Explicit --user-agent forward switches task XML and manifest back to forward.
+        assert_eq!(
+            super::run_install_with_ui(
+                &InstallCliOptions {
+                    user_agent_mode: Some(UserAgentMode::Forward),
+                    yes: true,
+                    no_wsl: true,
+                    skip_diagnose: true,
+                    ..InstallCliOptions::default()
+                },
+                &resolved_default,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                UiLang::En,
+                false,
+                &mut stdin,
+                &mut Vec::new(),
+            )
+            .expect("switch back to forward"),
+            ExitCode::SUCCESS
+        );
+        assert!(
+            sched
+                .last_xml
+                .lock()
+                .expect("lock")
+                .as_deref()
+                .is_some_and(|xml| !xml.contains("--user-agent"))
+        );
+        let cleared_manifest =
+            InstallManifest::parse(&fs::read_to_string(ctx.manifest_path()).expect("read"))
+                .expect("parse");
+        assert_eq!(cleared_manifest.user_agent_mode, UserAgentMode::Forward);
     }
 }

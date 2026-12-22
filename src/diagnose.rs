@@ -123,6 +123,16 @@ where
     let _ = writeln!(out, "  WPAD Enabled: {}", cfg.wpad_enabled);
     let _ = writeln!(
         out,
+        "  User-Agent Mode: {}",
+        match cfg.user_agent_mode {
+            pacgate_core::policy::UserAgentMode::Forward => "forward".to_owned(),
+            pacgate_core::policy::UserAgentMode::Curl => {
+                format!("curl ({})", pacgate_core::policy::DEFAULT_CURL_USER_AGENT)
+            }
+        }
+    );
+    let _ = writeln!(
+        out,
         "  Allowed CONNECT Ports: {:?}",
         cfg.allowed_connect_ports
     );

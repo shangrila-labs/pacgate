@@ -54,6 +54,42 @@ impl OffVpnPolicy {
     }
 }
 
+/// Default `User-Agent` value sent upstream when `UserAgentMode::Curl` is enabled.
+pub const DEFAULT_CURL_USER_AGENT: &str = "curl/8.14.1";
+
+/// Controls how `pacgate` sets the `User-Agent` header on requests sent to an upstream proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UserAgentMode {
+    /// Forward the client's `User-Agent` header verbatim (default).
+    #[default]
+    Forward,
+    /// Send a fixed `curl` `User-Agent` header instead of forwarding the client's value.
+    Curl,
+}
+
+impl UserAgentMode {
+    /// Parses `"forward"` or `"curl"` (case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self, PolicyError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "forward" => Ok(Self::Forward),
+            "curl" => Ok(Self::Curl),
+            _ => Err(PolicyError::InvalidConfigValue {
+                field: "UserAgentMode",
+                detail: format!("expected 'forward' or 'curl', got '{raw}'"),
+            }),
+        }
+    }
+
+    /// Canonical display value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Curl => "curl",
+        }
+    }
+}
+
 /// Complete validated runtime configuration for `pacgate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyConfig {
@@ -70,6 +106,8 @@ pub struct ProxyConfig {
     pub off_vpn_policy: OffVpnPolicy,
     /// Whether WinHTTP WPAD auto-detection is honored (default: `false` per ANSSI-PA-066 R31).
     pub wpad_enabled: bool,
+    /// How `User-Agent` is set on requests sent to an upstream proxy (default: `Forward`).
+    pub user_agent_mode: UserAgentMode,
     /// Maximum active client connections before rejecting with `503`.
     pub max_connections: usize,
     /// Maximum HTTP request/response header block size in bytes.
@@ -103,6 +141,7 @@ impl Default for ProxyConfig {
             allowed_connect_ports: vec![443, 80, 8080, 8443],
             off_vpn_policy: OffVpnPolicy::FailClosed,
             wpad_enabled: false,
+            user_agent_mode: UserAgentMode::Forward,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
             max_cold_replay_body_bytes: DEFAULT_MAX_COLD_REPLAY_BODY_BYTES,
@@ -170,6 +209,7 @@ pub struct CliOverrides {
     pub listen_port: Option<u16>,
     pub allow_direct_off_vpn: bool,
     pub allowed_proxies: Option<Vec<ProxyPinRule>>,
+    pub user_agent_mode: Option<UserAgentMode>,
     pub log_level: Option<LogLevel>,
 }
 
@@ -299,6 +339,10 @@ pub fn resolve_policy(
         config.allowed_proxies = pins;
     }
 
+    if let Some(mode) = cli.user_agent_mode {
+        config.user_agent_mode = mode;
+    }
+
     if let Some(level) = cli.log_level {
         if locked.log_level && level != config.log_level {
             return Err(PolicyError::LockedByPolicy { field: "LogLevel" });
@@ -345,8 +389,8 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     use super::{
-        CliOverrides, HklmPolicyOverrides, OffVpnPolicy, ProxyConfig, parse_port_list,
-        resolve_policy,
+        CliOverrides, DEFAULT_CURL_USER_AGENT, HklmPolicyOverrides, OffVpnPolicy, ProxyConfig,
+        UserAgentMode, parse_port_list, resolve_policy,
     };
     use crate::error::PolicyError;
     use crate::proxy_pin::parse_proxy_pin_list;
@@ -359,7 +403,32 @@ mod tests {
         assert!(resolved.config.allowed_proxies.is_empty());
         assert_eq!(resolved.config.off_vpn_policy, OffVpnPolicy::FailClosed);
         assert!(!resolved.config.wpad_enabled);
+        assert_eq!(resolved.config.user_agent_mode, UserAgentMode::Forward);
         assert!(resolved.locked.locked_names().is_empty());
+    }
+
+    #[test]
+    fn user_agent_mode_parses_and_applies_cli_override() {
+        assert_eq!(
+            UserAgentMode::parse("forward").expect("forward"),
+            UserAgentMode::Forward
+        );
+        assert_eq!(
+            UserAgentMode::parse("CURL").expect("curl"),
+            UserAgentMode::Curl
+        );
+        assert!(UserAgentMode::parse("edge").is_err());
+        assert!(DEFAULT_CURL_USER_AGENT.starts_with("curl/"));
+
+        let resolved = resolve_policy(
+            None,
+            CliOverrides {
+                user_agent_mode: Some(UserAgentMode::Curl),
+                ..CliOverrides::default()
+            },
+        )
+        .expect("curl user agent override valid");
+        assert_eq!(resolved.config.user_agent_mode, UserAgentMode::Curl);
     }
 
     #[test]
