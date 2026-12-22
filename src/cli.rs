@@ -34,6 +34,7 @@ pub struct InstallCliOptions {
     pub yes: bool,
     pub dry_run: bool,
     pub skip_diagnose: bool,
+    pub verbose: bool,
 }
 
 /// Options parsed for `pacgate uninstall`.
@@ -46,6 +47,7 @@ pub struct UninstallCliOptions {
     pub no_restart_wsl: bool,
     pub yes: bool,
     pub dry_run: bool,
+    pub verbose: bool,
 }
 
 /// Selected CLI execution mode.
@@ -62,7 +64,7 @@ pub enum RunMode {
     /// Revert per-user installation using `install-state.ini`.
     Uninstall(UninstallCliOptions),
     /// Inspect health of installed binary, Scheduled Task, listener, User env, and WSL.
-    Status,
+    Status { verbose: bool },
     /// Print version string and exit.
     Version,
     /// Print usage text and exit.
@@ -88,7 +90,7 @@ USAGE:\n\
     pacgate [OPTIONS]\n\
     pacgate install [INSTALL_OPTIONS]\n\
     pacgate uninstall [UNINSTALL_OPTIONS]\n\
-    pacgate status [-p, --port <1..65535>]\n\
+    pacgate status [-p, --port <1..65535>] [--verbose]\n\
     pacgate --check-url <URL> [OPTIONS]\n\
     pacgate --diagnose [URL...] [OPTIONS]\n\
 \n\
@@ -124,6 +126,7 @@ INSTALL OPTIONS (`pacgate install`):\n\
     -y, --yes                       Non-interactive mode (no prompts)\n\
         --dry-run                   Print planned actions without making changes\n\
         --skip-diagnose             Skip post-install PAC/Kerberos diagnostics\n\
+        --verbose                   Show detailed technical output and full diagnostics\n\
 \n\
 UNINSTALL OPTIONS (`pacgate uninstall`):\n\
         --keep-binary               Revert config and task without deleting pacgate.exe\n\
@@ -133,6 +136,7 @@ UNINSTALL OPTIONS (`pacgate uninstall`):\n\
         --no-restart-wsl            Do not prompt or run 'wsl --shutdown'\n\
     -y, --yes                       Non-interactive mode (no prompts)\n\
         --dry-run                   Print planned uninstall actions without making changes\n\
+        --verbose                   Show detailed technical output\n\
 \n\
 GENERAL:\n\
     -V, --version                   Print version and platform\n\
@@ -344,6 +348,11 @@ fn parse_install_args(items: &[String]) -> Result<ParsedCli, String> {
             i = i.saturating_add(1);
             continue;
         }
+        if arg == "--verbose" {
+            opts.verbose = true;
+            i = i.saturating_add(1);
+            continue;
+        }
 
         if let Some(val) = take_option_value(items, &mut i, "-p", "--port")? {
             overrides.listen_port = Some(parse_port_value(&val)?);
@@ -448,6 +457,11 @@ fn parse_uninstall_args(items: &[String]) -> Result<ParsedCli, String> {
             i = i.saturating_add(1);
             continue;
         }
+        if arg == "--verbose" {
+            opts.verbose = true;
+            i = i.saturating_add(1);
+            continue;
+        }
 
         return Err(format!(
             "unknown 'uninstall' argument '{arg}' (use --help for usage)"
@@ -469,6 +483,7 @@ fn parse_uninstall_args(items: &[String]) -> Result<ParsedCli, String> {
 
 fn parse_status_args(items: &[String]) -> Result<ParsedCli, String> {
     let mut overrides = CliOverrides::default();
+    let mut verbose = false;
     let mut i = 0usize;
 
     while i < items.len() {
@@ -482,6 +497,11 @@ fn parse_status_args(items: &[String]) -> Result<ParsedCli, String> {
         if arg == "-V" || arg == "--version" {
             return Ok(simple_parsed(RunMode::Version));
         }
+        if arg == "--verbose" {
+            verbose = true;
+            i = i.saturating_add(1);
+            continue;
+        }
         if let Some(val) = take_option_value(items, &mut i, "-p", "--port")? {
             overrides.listen_port = Some(parse_port_value(&val)?);
             continue;
@@ -493,7 +513,7 @@ fn parse_status_args(items: &[String]) -> Result<ParsedCli, String> {
     }
 
     Ok(ParsedCli {
-        mode: RunMode::Status,
+        mode: RunMode::Status { verbose },
         overrides,
         log_file: None,
         disable_log_file: false,
@@ -676,15 +696,18 @@ mod tests {
                 yes: true,
                 dry_run: true,
                 skip_diagnose: true,
+                verbose: false,
             })
         );
 
-        let start_only = parse_args(["install", "--start-only", "--yes"]).expect("start-only");
+        let start_only =
+            parse_args(["install", "--start-only", "--yes", "--verbose"]).expect("start-only");
         assert_eq!(
             start_only.mode,
             RunMode::Install(InstallCliOptions {
                 start_only: true,
                 yes: true,
+                verbose: true,
                 ..InstallCliOptions::default()
             })
         );
@@ -716,6 +739,7 @@ mod tests {
             "--no-restart-wsl",
             "-y",
             "--dry-run",
+            "--verbose",
         ])
         .expect("uninstall");
         assert_eq!(
@@ -728,12 +752,16 @@ mod tests {
                 no_restart_wsl: true,
                 yes: true,
                 dry_run: true,
+                verbose: true,
             })
         );
 
         let st = parse_args(["status", "-p", "8118"]).expect("status");
-        assert_eq!(st.mode, RunMode::Status);
+        assert_eq!(st.mode, RunMode::Status { verbose: false });
         assert_eq!(st.overrides.listen_port, Some(8118));
+
+        let st_v = parse_args(["status", "--verbose"]).expect("status verbose");
+        assert_eq!(st_v.mode, RunMode::Status { verbose: true });
 
         // Conflicting and unsafe options are rejected cleanly.
         assert!(parse_args(["install", "--in-place", "--install-dir", r"C:\a"]).is_err());

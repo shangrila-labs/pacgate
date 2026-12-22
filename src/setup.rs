@@ -38,6 +38,7 @@ use pacgate_win32::schedule_delete_on_reboot;
 
 use crate::cli::{DEFAULT_DIAGNOSE_URLS, InstallCliOptions, UninstallCliOptions};
 use crate::diagnose;
+use crate::ui::{UiLang, dot_row, format_wsl_label, is_yes_answer, wrapper_verified_from_env};
 
 /// Relative filename for the persisted non-sensitive install manifest under `state_dir`.
 pub const INSTALL_MANIFEST_FILENAME: &str = "install-state.ini";
@@ -227,6 +228,55 @@ pub fn run_install<E, T, Wsl, P, Pac, Dns, Auth, In, Out>(
     pac: &Pac,
     dns: Dns,
     auth: &Auth,
+    input: &mut In,
+    out: &mut Out,
+) -> Result<ExitCode, SetupError>
+where
+    E: UserEnvStore,
+    T: TaskScheduler,
+    Wsl: WslController,
+    P: LoopbackProbe,
+    Pac: PacResolver,
+    Dns: CnameResolver,
+    Auth: KerberosAuth,
+    In: BufRead,
+    Out: Write,
+{
+    run_install_with_ui(
+        opts,
+        resolved,
+        platform_name,
+        ctx,
+        env_store,
+        scheduler,
+        wsl,
+        probe,
+        pac,
+        dns,
+        auth,
+        UiLang::detect(),
+        wrapper_verified_from_env(),
+        input,
+        out,
+    )
+}
+
+/// Executes `pacgate install` with explicit UI language and wrapper verification flag.
+#[allow(clippy::too_many_arguments)]
+pub fn run_install_with_ui<E, T, Wsl, P, Pac, Dns, Auth, In, Out>(
+    opts: &InstallCliOptions,
+    resolved: &ResolvedPolicy,
+    platform_name: &str,
+    ctx: &SetupContext,
+    env_store: &E,
+    scheduler: &T,
+    wsl: &Wsl,
+    probe: &P,
+    pac: &Pac,
+    dns: Dns,
+    auth: &Auth,
+    lang: UiLang,
+    wrapper_verified: bool,
     input: &mut In,
     out: &mut Out,
 ) -> Result<ExitCode, SetupError>
@@ -432,11 +482,63 @@ where
         return Ok(ExitCode::SUCCESS);
     }
 
-    let _ = writeln!(
-        out,
-        "=== Installing pacgate {} (127.0.0.1:{port}) ===",
-        env!("CARGO_PKG_VERSION")
-    );
+    let is_upgrade = existing_manifest.is_some() || existing_task != TaskState::NotInstalled;
+    let ver = env!("CARGO_PKG_VERSION");
+
+    if opts.verbose {
+        let _ = writeln!(out, "=== Installing pacgate {ver} (127.0.0.1:{port}) ===");
+    } else {
+        match (is_upgrade, lang) {
+            (false, UiLang::En) => {
+                let _ = writeln!(out, "Welcome to pacgate Setup (v{ver})");
+                if wsl_available || opts.no_wsl {
+                    let _ = writeln!(
+                        out,
+                        "This connects your apps and Linux tools to the company network."
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "This connects your apps to the company network automatically."
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "No admin rights or passwords are needed. You can undo this anytime."
+                );
+            }
+            (false, UiLang::Fr) => {
+                let _ = writeln!(
+                    out,
+                    "Bienvenue dans l'assistant d'installation de pacgate (v{ver})"
+                );
+                if wsl_available || opts.no_wsl {
+                    let _ = writeln!(
+                        out,
+                        "Cet outil connecte vos applications et Linux (WSL) au réseau de l'organisation."
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "Cet outil connecte vos applications au réseau de l'organisation."
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "Aucun droit administrateur ni mot de passe n'est demandé."
+                );
+                let _ = writeln!(out, "Vous pouvez tout retirer à tout moment.");
+            }
+            (true, UiLang::En) => {
+                let _ = writeln!(out, "Updating pacgate to v{ver}");
+                let _ = writeln!(out, "Your existing settings are kept safely.");
+            }
+            (true, UiLang::Fr) => {
+                let _ = writeln!(out, "Mise à jour de pacgate vers la version {ver}");
+                let _ = writeln!(out, "Vos réglages existants sont conservés.");
+            }
+        }
+    }
 
     // Initialize incremental recovery manifest from existing baseline (if upgrading) or fresh state,
     // and checkpoint it BEFORE every host mutation so any mid-install failure remains cleanly
@@ -464,10 +566,12 @@ where
 
     // 1. Stop existing task before checking port availability, swapping binary, or updating XML.
     if existing_task != TaskState::NotInstalled {
-        let _ = writeln!(out, "[1/6] Stopping existing '{task_name}' task...");
+        if opts.verbose {
+            let _ = writeln!(out, "[1/6] Stopping existing '{task_name}' task...");
+        }
         let _ = scheduler.stop_task(&task_name);
         wait_for_port_stopped(probe, prev_port, Duration::from_secs(3));
-    } else {
+    } else if opts.verbose {
         let _ = writeln!(out, "[1/6] No prior '{task_name}' task running.");
     }
 
@@ -478,6 +582,43 @@ where
             let _ = scheduler.start_task(&task_name);
         }
         return Err(SetupError::PortInUse(port));
+    }
+
+    if !opts.verbose {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{}",
+            match lang {
+                UiLang::En => "1. Getting ready",
+                UiLang::Fr => "1. Préparation",
+            }
+        );
+        let check_label = match (wrapper_verified, lang) {
+            (true, UiLang::En) => "   Check installer file",
+            (true, UiLang::Fr) => "   Vérifier le fichier d'installation",
+            (false, UiLang::En) => "   Check system readiness",
+            (false, UiLang::Fr) => "   Vérifier l'état du poste",
+        };
+        let _ = writeln!(out, "{}", dot_row(check_label, lang.done()));
+        if existing_task != TaskState::NotInstalled {
+            let pause_label = match lang {
+                UiLang::En => "   Pause current version",
+                UiLang::Fr => "   Mettre en pause la version actuelle",
+            };
+            let _ = writeln!(out, "{}", dot_row(pause_label, lang.done()));
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{}",
+            match (is_upgrade, lang) {
+                (false, UiLang::En) => "2. Setting up pacgate on your account",
+                (false, UiLang::Fr) => "2. Installation sur votre compte",
+                (true, UiLang::En) => "2. Updating your account",
+                (true, UiLang::Fr) => "2. Mise à jour sur votre compte",
+            }
+        );
     }
 
     // Track per-step mutations so `--rollback-on-failure` (used by MSI upgrades and CLI-to-MSI
@@ -494,22 +635,44 @@ where
     let apply_result: Result<bool, SetupError> = (|| {
         // 2. Stage & atomically install binary (unless --in-place or already running from target).
         if will_copy_binary {
-            let _ = writeln!(out, "[2/6] Installing binary to {target_exe_str}...");
+            if opts.verbose {
+                let _ = writeln!(out, "[2/6] Installing binary to {target_exe_str}...");
+            }
             install_binary_atomically(&ctx.current_exe, &install_dir, &target_exe)?;
-        } else {
+        } else if opts.verbose {
             let _ = writeln!(out, "[2/6] Registering binary in place: {target_exe_str}");
         }
         working_manifest.installed_exe = target_exe_str.to_owned();
         persist_manifest(&ctx.manifest_path(), &working_manifest)?;
+        if !opts.verbose {
+            let label = match (is_upgrade, lang) {
+                (false, UiLang::En) => "   Install pacgate for your user",
+                (false, UiLang::Fr) => "   Installer pacgate dans votre espace",
+                (true, UiLang::En) => "   Replace pacgate with the new version",
+                (true, UiLang::Fr) => "   Remplacer pacgate par la nouvelle version",
+            };
+            let _ = writeln!(out, "{}", dot_row(label, lang.done()));
+        }
 
         // 3. Register and start per-user headless Scheduled Task.
-        let _ = writeln!(
-            out,
-            "[3/6] Registering and starting per-user headless logon task '{task_name}'..."
-        );
+        if opts.verbose {
+            let _ = writeln!(
+                out,
+                "[3/6] Registering and starting per-user headless logon task '{task_name}'..."
+            );
+        }
         task_mutated = true;
         scheduler.create_task_from_xml(&task_name, &task_xml)?;
         scheduler.start_task(&task_name)?;
+        if !opts.verbose {
+            let label = match (is_upgrade, lang) {
+                (false, UiLang::En) => "   Start automatically when you sign in",
+                (false, UiLang::Fr) => "   Activer le lancement au démarrage",
+                (true, UiLang::En) => "   Restart automatic startup",
+                (true, UiLang::Fr) => "   Relancer le démarrage automatique",
+            };
+            let _ = writeln!(out, "{}", dot_row(label, lang.done()));
+        }
 
         // 4. Update HKCU\Environment (User PATH + HTTP_PROXY/HTTPS_PROXY/NO_PROXY) + broadcast.
         let mut env_changed = false;
@@ -660,40 +823,78 @@ where
                     .managed_proxy_ports
                     .push(working_manifest.port);
             }
-            let _ = writeln!(
-                out,
-                "[WARN] Port changed from {} to {port} with --no-env; HKCU\\Environment proxy variables still point to {}.",
-                working_manifest.port, working_manifest.port
-            );
+            if opts.verbose {
+                let _ = writeln!(
+                    out,
+                    "[WARN] Port changed from {} to {port} with --no-env; HKCU\\Environment proxy variables still point to {}.",
+                    working_manifest.port, working_manifest.port
+                );
+            }
         }
 
         if env_changed {
             env_store.broadcast_change()?;
-            let _ = writeln!(
-                out,
-                "[4/6] Updated HKCU\\Environment and broadcast WM_SETTINGCHANGE."
-            );
-        } else {
+            if opts.verbose {
+                let _ = writeln!(
+                    out,
+                    "[4/6] Updated HKCU\\Environment and broadcast WM_SETTINGCHANGE."
+                );
+            }
+        } else if opts.verbose {
             let _ = writeln!(out, "[4/6] HKCU\\Environment unchanged.");
+        }
+        if !opts.verbose {
+            let label = match (is_upgrade, lang) {
+                (false, UiLang::En) => "   Update your app network settings",
+                (false, UiLang::Fr) => "   Mettre à jour les réglages réseau",
+                (true, UiLang::En) => "   Keep network settings up to date",
+                (true, UiLang::Fr) => "   Actualiser les réglages réseau",
+            };
+            let status = if opts.no_env && opts.no_path {
+                lang.skipped()
+            } else {
+                lang.done()
+            };
+            let _ = writeln!(out, "{}", dot_row(label, status));
         }
 
         // 5. Configure .wslconfig and targeted WSL2 Linux distros (when WSL is present).
         let mut wsl_mutated = false;
 
         if opts.no_wsl {
-            if prev_port != port && !working_manifest.configured_wsl_distros.is_empty() {
+            if opts.verbose {
+                if prev_port != port && !working_manifest.configured_wsl_distros.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "[WARN] Port changed from {prev_port} to {port} with --no-wsl; previously configured WSL distro(s) [{}] still point to {prev_port}.",
+                        working_manifest.configured_wsl_distros.join(", ")
+                    );
+                }
+                let _ = writeln!(out, "[5/6] Skipping WSL2 configuration (--no-wsl).");
+            } else {
+                let label = match (is_upgrade, lang) {
+                    (false, UiLang::En) => "   Configure Linux (WSL)",
+                    (false, UiLang::Fr) => "   Configurer Linux (WSL)",
+                    (true, UiLang::En) => "   Refresh Linux (WSL)",
+                    (true, UiLang::Fr) => "   Actualiser Linux (WSL)",
+                };
+                let _ = writeln!(out, "{}", dot_row(label, lang.skipped()));
+            }
+        } else if !wsl_available {
+            if opts.verbose {
                 let _ = writeln!(
                     out,
-                    "[WARN] Port changed from {prev_port} to {port} with --no-wsl; previously configured WSL distro(s) [{}] still point to {prev_port}.",
-                    working_manifest.configured_wsl_distros.join(", ")
+                    "[5/6] WSL2 not detected on this host; skipping .wslconfig and Linux distro setup."
                 );
+            } else {
+                let label = match (is_upgrade, lang) {
+                    (false, UiLang::En) => "   Configure Linux (WSL)",
+                    (false, UiLang::Fr) => "   Configurer Linux (WSL)",
+                    (true, UiLang::En) => "   Refresh Linux (WSL)",
+                    (true, UiLang::Fr) => "   Actualiser Linux (WSL)",
+                };
+                let _ = writeln!(out, "{}", dot_row(label, lang.skipped_not_installed()));
             }
-            let _ = writeln!(out, "[5/6] Skipping WSL2 configuration (--no-wsl).");
-        } else if !wsl_available {
-            let _ = writeln!(
-                out,
-                "[5/6] WSL2 not detected on this host; skipping .wslconfig and Linux distro setup."
-            );
         } else {
             if let Some(merged) = wslconfig_merge {
                 if !working_manifest.wslconfig_managed {
@@ -724,14 +925,16 @@ where
                     write_file_atomically(&ctx.wslconfig_path(), &merged.content)?;
                     wsl_mutated = true;
                 }
-                let _ = writeln!(
-                    out,
-                    "[5/6] .wslconfig ready (networkingMode={}, dnsTunneling=true, autoProxy=false).",
-                    merged
-                        .effective_networking_mode
-                        .as_deref()
-                        .unwrap_or("keep")
-                );
+                if opts.verbose {
+                    let _ = writeln!(
+                        out,
+                        "[5/6] .wslconfig ready (networkingMode={}, dnsTunneling=true, autoProxy=false).",
+                        merged
+                            .effective_networking_mode
+                            .as_deref()
+                            .unwrap_or("keep")
+                    );
+                }
             }
 
             // Prune distros that were uninstalled externally when migrating on a port change.
@@ -744,10 +947,12 @@ where
             }
 
             if target_distros.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "      No user WSL distributions installed (internal runtimes skipped)."
-                );
+                if opts.verbose {
+                    let _ = writeln!(
+                        out,
+                        "      No user WSL distributions installed (internal runtimes skipped)."
+                    );
+                }
             } else {
                 for distro in &target_distros {
                     if !working_manifest
@@ -766,8 +971,20 @@ where
                     }
                     applied_wsl_distros.push(distro.clone());
                     wsl_mutated = true;
-                    let _ = writeln!(out, "      Configured WSL2 distro '{distro}'.");
+                    if opts.verbose {
+                        let _ = writeln!(out, "      Configured WSL2 distro '{distro}'.");
+                    }
                 }
+            }
+            if !opts.verbose {
+                let base = match (is_upgrade, lang) {
+                    (false, UiLang::En) => "   Configure Linux",
+                    (false, UiLang::Fr) => "   Configurer Linux",
+                    (true, UiLang::En) => "   Refresh Linux",
+                    (true, UiLang::Fr) => "   Actualiser Linux",
+                };
+                let label = format_wsl_label(lang, &target_distros, base);
+                let _ = writeln!(out, "{}", dot_row(&label, lang.done()));
             }
             working_manifest.wsl_configured_port =
                 if working_manifest.configured_wsl_distros.is_empty() {
@@ -780,11 +997,13 @@ where
         // 6. Final manifest checkpoint confirming complete state.
         working_manifest.port = port;
         persist_manifest(&ctx.manifest_path(), &working_manifest)?;
-        let _ = writeln!(
-            out,
-            "[6/6] Saved install manifest to {}.",
-            ctx.manifest_path().display()
-        );
+        if opts.verbose {
+            let _ = writeln!(
+                out,
+                "[6/6] Saved install manifest to {}.",
+                ctx.manifest_path().display()
+            );
+        }
         Ok(wsl_mutated)
     })();
 
@@ -1016,22 +1235,44 @@ where
                 }
 
                 let rollback_complete = host_rollback_ok && wsl_rollback_ok;
-                let _ = writeln!(
-                    out,
-                    "[ROLLBACK] Install failed ({err}); restored prior host state (complete={rollback_complete}, host_ok={host_rollback_ok}, wsl_ok={wsl_rollback_ok})."
-                );
-                if !failed_restore_distros.is_empty() {
+                if opts.verbose {
                     let _ = writeln!(
                         out,
-                        "[WARN] WSL2 distro(s) [{}] could not be restored to the prior port; retained pending WSL recovery state in manifest (run 'pacgate install' once WSL is reachable).",
-                        failed_restore_distros.join(", ")
+                        "[ROLLBACK] Install failed ({err}); restored prior host state (complete={rollback_complete}, host_ok={host_rollback_ok}, wsl_ok={wsl_rollback_ok})."
                     );
-                }
-                if !unreverted_new_distros.is_empty() {
+                    if !failed_restore_distros.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "[WARN] WSL2 distro(s) [{}] could not be restored to the prior port; retained pending WSL recovery state in manifest (run 'pacgate install' once WSL is reachable).",
+                            failed_restore_distros.join(", ")
+                        );
+                    }
+                    if !unreverted_new_distros.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "[WARN] Newly touched WSL2 distro(s) [{}] could not be cleaned during rollback; retained in manifest for 'pacgate uninstall' or retry.",
+                            unreverted_new_distros.join(", ")
+                        );
+                    }
+                } else if rollback_complete {
                     let _ = writeln!(
                         out,
-                        "[WARN] Newly touched WSL2 distro(s) [{}] could not be cleaned during rollback; retained in manifest for 'pacgate uninstall' or retry.",
-                        unreverted_new_distros.join(", ")
+                        "{}",
+                        match lang {
+                            UiLang::En => "Restored your previous settings.",
+                            UiLang::Fr => "Vos réglages précédents ont été rétablis.",
+                        }
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        match lang {
+                            UiLang::En =>
+                                "Restored most settings. Saved recovery info was kept for Linux (WSL).",
+                            UiLang::Fr =>
+                                "La plupart des réglages ont été rétablis. Une sauvegarde WSL est conservée.",
+                        }
                     );
                 }
             }
@@ -1040,43 +1281,222 @@ where
     };
 
     // Optional WSL restart handling.
+    let mut wsl_restart_deferred = false;
     if wsl_mutated {
-        handle_wsl_restart(
+        let restarted = handle_wsl_restart(
             opts.restart_wsl,
             opts.no_restart_wsl,
             opts.yes,
             ctx.is_interactive,
+            opts.verbose,
+            lang,
+            &target_distros,
             wsl,
             input,
             out,
         )?;
+        wsl_restart_deferred = !restarted;
     }
 
     // Verify local listener health and optionally run condensed diagnostics.
     let listening = wait_for_port_listening(probe, port, Duration::from_secs(5));
-    if listening {
-        let _ = writeln!(out, "\n[OK] pacgate is listening on 127.0.0.1:{port}");
-    } else {
+    if opts.verbose {
+        if listening {
+            let _ = writeln!(out, "\n[OK] pacgate is listening on 127.0.0.1:{port}");
+        } else {
+            let _ = writeln!(
+                out,
+                "\n[WARN] pacgate task started, but 127.0.0.1:{port} did not accept connections within 5s. Run 'pacgate status' to inspect."
+            );
+        }
+
+        if !opts.skip_diagnose {
+            let _ = writeln!(out);
+            let urls: Vec<String> = DEFAULT_DIAGNOSE_URLS
+                .iter()
+                .map(|u| (*u).to_owned())
+                .collect();
+            let _diag_code =
+                diagnose::run_diagnose(&urls, platform_name, resolved, pac, dns, auth, out);
+        }
+
         let _ = writeln!(
             out,
-            "\n[WARN] pacgate task started, but 127.0.0.1:{port} did not accept connections within 5s. Run 'pacgate status' to inspect."
+            "\nInstall complete. Open a new terminal or restart desktop apps to pick up User environment variables."
         );
+        return Ok(ExitCode::SUCCESS);
     }
 
-    if !opts.skip_diagnose {
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{}",
+        match lang {
+            UiLang::En => "3. Checking everything works",
+            UiLang::Fr => "3. Vérification",
+        }
+    );
+
+    if !listening {
+        let label = match lang {
+            UiLang::En => "   Start pacgate locally",
+            UiLang::Fr => "   Démarrer pacgate sur votre poste",
+        };
+        let _ = writeln!(out, "{}", dot_row(label, lang.needs_attention()));
         let _ = writeln!(out);
+        match lang {
+            UiLang::En => {
+                let _ = writeln!(
+                    out,
+                    "pacgate is installed, but did not finish starting yet."
+                );
+                let _ = writeln!(out, "Wait a moment and run: pacgate status");
+            }
+            UiLang::Fr => {
+                let _ = writeln!(
+                    out,
+                    "pacgate est installé, mais ne répond pas encore sur votre poste."
+                );
+                let _ = writeln!(out, "Patientez un instant puis lancez : pacgate status");
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let diag_ok = if opts.skip_diagnose {
+        let label = match lang {
+            UiLang::En => "   Start pacgate locally",
+            UiLang::Fr => "   Démarrer pacgate sur votre poste",
+        };
+        let _ = writeln!(out, "{}", dot_row(label, lang.done()));
+        true
+    } else {
         let urls: Vec<String> = DEFAULT_DIAGNOSE_URLS
             .iter()
             .map(|u| (*u).to_owned())
             .collect();
-        let _diag_code =
-            diagnose::run_diagnose(&urls, platform_name, resolved, pac, dns, auth, out);
+        let code = diagnose::run_diagnose(
+            &urls,
+            platform_name,
+            resolved,
+            pac,
+            dns,
+            auth,
+            &mut io::sink(),
+        );
+        let ok = code == ExitCode::SUCCESS;
+        if ok {
+            let label = match lang {
+                UiLang::En => "   Test company network connection",
+                UiLang::Fr => "   Tester l'accès au réseau de l'organisation",
+            };
+            let _ = writeln!(out, "{}", dot_row(label, lang.done()));
+        } else {
+            let start_label = match lang {
+                UiLang::En => "   Start pacgate locally",
+                UiLang::Fr => "   Démarrer pacgate sur votre poste",
+            };
+            let test_label = match lang {
+                UiLang::En => "   Test company network connection",
+                UiLang::Fr => "   Tester l'accès au réseau de l'organisation",
+            };
+            let _ = writeln!(out, "{}", dot_row(start_label, lang.done()));
+            let _ = writeln!(out, "{}", dot_row(test_label, lang.needs_attention()));
+        }
+        ok
+    };
+
+    let _ = writeln!(out);
+    if !diag_ok {
+        match lang {
+            UiLang::En => {
+                let _ = writeln!(out, "pacgate is installed and safe to leave running.");
+                let _ = writeln!(
+                    out,
+                    "We could not reach the company network yet. You may be off VPN."
+                );
+                let _ = writeln!(out);
+                let _ = writeln!(out, "Next steps:");
+                let _ = writeln!(out, "  1. Connect to your VPN or office network.");
+                let _ = writeln!(out, "  2. Run 'pacgate status' to check again.");
+                let _ = writeln!(
+                    out,
+                    "  3. If it still fails, send 'pacgate --diagnose' output to IT."
+                );
+            }
+            UiLang::Fr => {
+                let _ = writeln!(out, "pacgate est installé. Vous pouvez le laisser actif.");
+                let _ = writeln!(
+                    out,
+                    "Le réseau de l'organisation ne répond pas encore (VPN déconnecté ?)."
+                );
+                let _ = writeln!(out);
+                let _ = writeln!(out, "Étapes suivantes :");
+                let _ = writeln!(out, "  1. Connectez-vous au VPN ou au réseau du bureau.");
+                let _ = writeln!(out, "  2. Lancez 'pacgate status' pour vérifier à nouveau.");
+                let _ = writeln!(
+                    out,
+                    "  3. Si besoin, envoyez 'pacgate --diagnose' au support."
+                );
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
     }
 
-    let _ = writeln!(
-        out,
-        "\nInstall complete. Open a new terminal or restart desktop apps to pick up User environment variables."
-    );
+    match (is_upgrade, wsl_restart_deferred, lang) {
+        (true, true, UiLang::En) => {
+            let _ = writeln!(out, "All set. pacgate is updated to v{ver}.");
+            let _ = writeln!(
+                out,
+                "Remember to restart WSL when you are ready, then reopen your apps."
+            );
+        }
+        (true, false, UiLang::En) => {
+            let _ = writeln!(out, "All set. pacgate is updated to v{ver}.");
+            let _ = writeln!(out, "Close and reopen your apps and terminals to finish.");
+        }
+        (false, true, UiLang::En) => {
+            let _ = writeln!(
+                out,
+                "All set. Close and reopen your apps and terminals to finish."
+            );
+            let _ = writeln!(out, "Remember to restart WSL when you are ready.");
+        }
+        (false, false, UiLang::En) => {
+            let _ = writeln!(
+                out,
+                "All set. Close and reopen your apps and terminals to finish."
+            );
+            let _ = writeln!(out, "Check status later: pacgate status");
+            let _ = writeln!(out, "Remove anytime:     pacgate uninstall");
+        }
+        (true, true, UiLang::Fr) => {
+            let _ = writeln!(out, "Tout est prêt. pacgate est à jour (version {ver}).");
+            let _ = writeln!(
+                out,
+                "Pensez à redémarrer WSL plus tard, puis rouvrez vos applications."
+            );
+        }
+        (true, false, UiLang::Fr) => {
+            let _ = writeln!(out, "Tout est prêt. pacgate est à jour (version {ver}).");
+            let _ = writeln!(out, "Fermez puis rouvrez vos applications et terminaux.");
+        }
+        (false, true, UiLang::Fr) => {
+            let _ = writeln!(
+                out,
+                "Tout est prêt. Fermez puis rouvrez vos applications et terminaux."
+            );
+            let _ = writeln!(out, "Pensez à redémarrer WSL plus tard.");
+        }
+        (false, false, UiLang::Fr) => {
+            let _ = writeln!(
+                out,
+                "Tout est prêt. Fermez puis rouvrez vos applications et terminaux."
+            );
+            let _ = writeln!(out, "Vérifier l'état : pacgate status");
+            let _ = writeln!(out, "Tout retirer    : pacgate uninstall");
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1152,6 +1572,44 @@ pub fn run_uninstall<E, T, Wsl, P, In, Out>(
     scheduler: &T,
     wsl: &Wsl,
     probe: &P,
+    input: &mut In,
+    out: &mut Out,
+) -> Result<ExitCode, SetupError>
+where
+    E: UserEnvStore,
+    T: TaskScheduler,
+    Wsl: WslController,
+    P: LoopbackProbe,
+    In: BufRead,
+    Out: Write,
+{
+    run_uninstall_with_ui(
+        opts,
+        fallback_port,
+        ctx,
+        env_store,
+        scheduler,
+        wsl,
+        probe,
+        UiLang::detect(),
+        wrapper_verified_from_env(),
+        input,
+        out,
+    )
+}
+
+/// Executes `pacgate uninstall` with explicit UI language and wrapper verification flag.
+#[allow(clippy::too_many_arguments)]
+pub fn run_uninstall_with_ui<E, T, Wsl, P, In, Out>(
+    opts: &UninstallCliOptions,
+    fallback_port: u16,
+    ctx: &SetupContext,
+    env_store: &E,
+    scheduler: &T,
+    wsl: &Wsl,
+    probe: &P,
+    lang: UiLang,
+    wrapper_verified: bool,
     input: &mut In,
     out: &mut Out,
 ) -> Result<ExitCode, SetupError>
@@ -1242,25 +1700,114 @@ where
         return Ok(ExitCode::SUCCESS);
     }
 
-    let _ = writeln!(out, "=== Uninstalling pacgate ===");
-
-    // 1. Stop and delete Scheduled Task (idempotent if already removed).
     let task_state = scheduler.query_task(&task_name)?;
-    if task_state != TaskState::NotInstalled {
-        let _ = scheduler.stop_task(&task_name);
-        wait_for_port_stopped(probe, port, Duration::from_secs(3));
-        scheduler.delete_task(&task_name)?;
-        let _ = writeln!(out, "[1/5] Stopped and removed task '{task_name}'.");
+
+    if opts.verbose {
+        let _ = writeln!(out, "=== Uninstalling pacgate ===");
+        if task_state != TaskState::NotInstalled {
+            let _ = scheduler.stop_task(&task_name);
+            wait_for_port_stopped(probe, port, Duration::from_secs(3));
+            scheduler.delete_task(&task_name)?;
+            let _ = writeln!(out, "[1/5] Stopped and removed task '{task_name}'.");
+        } else {
+            let _ = writeln!(out, "[1/5] Task '{task_name}' is not registered.");
+        }
     } else {
-        let _ = writeln!(out, "[1/5] Task '{task_name}' is not registered.");
+        let _ = writeln!(
+            out,
+            "{}",
+            match lang {
+                UiLang::En => "Removing pacgate from your account",
+                UiLang::Fr => "Désinstallation de pacgate de votre compte",
+            }
+        );
+        if existing_manifest.is_none() && task_state == TaskState::NotInstalled {
+            let _ = writeln!(out);
+            match lang {
+                UiLang::En => {
+                    let _ = writeln!(out, "pacgate is not currently installed on your account.");
+                    let _ = writeln!(out, "Nothing needed to be removed.");
+                }
+                UiLang::Fr => {
+                    let _ = writeln!(out, "pacgate n'est pas installé sur votre compte.");
+                    let _ = writeln!(out, "Aucune suppression n'est nécessaire.");
+                }
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        let _ = writeln!(
+            out,
+            "{}",
+            match lang {
+                UiLang::En => "Your previous network settings will be restored.",
+                UiLang::Fr => "Vos réglages réseau d'origine vont être rétablis.",
+            }
+        );
+        let _ = writeln!(out);
+        if wrapper_verified {
+            let _ = writeln!(
+                out,
+                "{}",
+                match lang {
+                    UiLang::En => "1. Getting ready",
+                    UiLang::Fr => "1. Préparation",
+                }
+            );
+            let check_label = match lang {
+                UiLang::En => "   Check installer file",
+                UiLang::Fr => "   Vérifier le fichier de désinstallation",
+            };
+            let _ = writeln!(out, "{}", dot_row(check_label, lang.done()));
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "{}",
+                match lang {
+                    UiLang::En => "2. Removing pacgate",
+                    UiLang::Fr => "2. Suppression",
+                }
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{}",
+                match lang {
+                    UiLang::En => "1. Removing pacgate",
+                    UiLang::Fr => "1. Suppression",
+                }
+            );
+        }
+
+        if task_state != TaskState::NotInstalled {
+            let _ = scheduler.stop_task(&task_name);
+            wait_for_port_stopped(probe, port, Duration::from_secs(3));
+            scheduler.delete_task(&task_name)?;
+        }
+        let stop_label = match lang {
+            UiLang::En => "   Stop automatic startup",
+            UiLang::Fr => "   Arrêter le lancement au démarrage",
+        };
+        let _ = writeln!(out, "{}", dot_row(stop_label, lang.done()));
     }
 
     let Some(manifest) = existing_manifest else {
-        let _ = writeln!(
-            out,
-            "No install manifest found at {}; nothing further to revert.",
-            ctx.manifest_path().display()
-        );
+        if opts.verbose {
+            let _ = writeln!(
+                out,
+                "No install manifest found at {}; nothing further to revert.",
+                ctx.manifest_path().display()
+            );
+        } else {
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "{}",
+                match lang {
+                    UiLang::En => "pacgate has been removed.",
+                    UiLang::Fr => "pacgate est désinstallé.",
+                }
+            );
+        }
         return Ok(ExitCode::SUCCESS);
     };
 
@@ -1354,19 +1901,40 @@ where
 
     if env_changed {
         env_store.broadcast_change()?;
-        let _ = writeln!(
-            out,
-            "[2/5] Reverted HKCU\\Environment and broadcast WM_SETTINGCHANGE."
-        );
-    } else {
+        if opts.verbose {
+            let _ = writeln!(
+                out,
+                "[2/5] Reverted HKCU\\Environment and broadcast WM_SETTINGCHANGE."
+            );
+        }
+    } else if opts.verbose {
         let _ = writeln!(out, "[2/5] HKCU\\Environment already clean.");
+    }
+    if !opts.verbose {
+        let restore_label = match lang {
+            UiLang::En => "   Restore your app network settings",
+            UiLang::Fr => "   Rétablir vos réglages réseau",
+        };
+        let _ = writeln!(out, "{}", dot_row(restore_label, lang.done()));
     }
 
     // 3. Revert .wslconfig and configured WSL2 distros.
     let mut wsl_mutated = false;
     let mut failed_wsl_distros: Vec<String> = Vec::new();
     if opts.no_wsl {
-        let _ = writeln!(out, "[3/5] Skipping WSL2 revert (--no-wsl).");
+        if opts.verbose {
+            let _ = writeln!(out, "[3/5] Skipping WSL2 revert (--no-wsl).");
+        } else if !manifest.configured_wsl_distros.is_empty() {
+            let label = format_wsl_label(
+                lang,
+                &manifest.configured_wsl_distros,
+                match lang {
+                    UiLang::En => "   Remove settings from Linux",
+                    UiLang::Fr => "   Nettoyer Linux",
+                },
+            );
+            let _ = writeln!(out, "{}", dot_row(&label, lang.skipped()));
+        }
     } else {
         if manifest.wslconfig_managed
             && let Some(current_wsl) = read_optional_file(&ctx.wslconfig_path())?
@@ -1392,26 +1960,32 @@ where
                     if let Some(ref list) = installed_distros
                         && !list.iter().any(|d| d.name.eq_ignore_ascii_case(distro))
                     {
-                        let _ = writeln!(
-                            out,
-                            "      WSL distro '{distro}' is no longer installed; skipping."
-                        );
+                        if opts.verbose {
+                            let _ = writeln!(
+                                out,
+                                "      WSL distro '{distro}' is no longer installed; skipping."
+                            );
+                        }
                         continue;
                     }
                     match wsl.remove_distro_proxy(distro) {
                         Ok(()) => {
                             wsl_mutated = true;
-                            let _ = writeln!(
-                                out,
-                                "      Removed pacgate proxy config from '{distro}'."
-                            );
+                            if opts.verbose {
+                                let _ = writeln!(
+                                    out,
+                                    "      Removed pacgate proxy config from '{distro}'."
+                                );
+                            }
                         }
                         Err(err) => {
                             failed_wsl_distros.push(distro.clone());
-                            let _ = writeln!(
-                                out,
-                                "      [WARN] Could not clean WSL distro '{distro}' ({err}); retaining in recovery manifest."
-                            );
+                            if opts.verbose {
+                                let _ = writeln!(
+                                    out,
+                                    "      [WARN] Could not clean WSL distro '{distro}' ({err}); retaining in recovery manifest."
+                                );
+                            }
                         }
                     }
                 }
@@ -1420,21 +1994,44 @@ where
                 // treat them as incomplete cleanup so recovery metadata is preserved until WSL
                 // returns (or the user passes `--no-wsl` if WSL was permanently uninstalled).
                 failed_wsl_distros.extend(manifest.configured_wsl_distros.iter().cloned());
+                if opts.verbose {
+                    let _ = writeln!(
+                        out,
+                        "      [WARN] WSL2 is unavailable; retaining [{}] in recovery manifest (re-run 'pacgate uninstall' once WSL is reachable, or pass '--no-wsl' if WSL was permanently uninstalled).",
+                        failed_wsl_distros.join(", ")
+                    );
+                }
+            }
+        }
+        if opts.verbose {
+            if failed_wsl_distros.is_empty() {
+                let _ = writeln!(out, "[3/5] WSL2 revert complete.");
+            } else {
                 let _ = writeln!(
                     out,
-                    "      [WARN] WSL2 is unavailable; retaining [{}] in recovery manifest (re-run 'pacgate uninstall' once WSL is reachable, or pass '--no-wsl' if WSL was permanently uninstalled).",
+                    "[3/5] WSL2 revert incomplete; failed distro(s): [{}].",
                     failed_wsl_distros.join(", ")
                 );
             }
-        }
-        if failed_wsl_distros.is_empty() {
-            let _ = writeln!(out, "[3/5] WSL2 revert complete.");
-        } else {
-            let _ = writeln!(
-                out,
-                "[3/5] WSL2 revert incomplete; failed distro(s): [{}].",
-                failed_wsl_distros.join(", ")
-            );
+        } else if !manifest.configured_wsl_distros.is_empty() || wsl_mutated {
+            let base = if failed_wsl_distros.is_empty() {
+                match lang {
+                    UiLang::En => "   Remove settings from Linux",
+                    UiLang::Fr => "   Nettoyer Linux",
+                }
+            } else {
+                match lang {
+                    UiLang::En => "   Clean up Linux",
+                    UiLang::Fr => "   Nettoyer Linux",
+                }
+            };
+            let label = format_wsl_label(lang, &manifest.configured_wsl_distros, base);
+            let status = if failed_wsl_distros.is_empty() {
+                lang.done()
+            } else {
+                lang.needs_attention()
+            };
+            let _ = writeln!(out, "{}", dot_row(&label, status));
         }
     }
 
@@ -1473,42 +2070,95 @@ where
     // 4. Remove binary unless --keep-binary (MSI true uninstall removes the file itself).
     //    Done BEFORE deleting the manifest so a locked/unexpected binary retains recovery state.
     if opts.keep_binary {
-        let _ = writeln!(out, "[4/5] Keeping binary on disk (--keep-binary).");
+        if opts.verbose {
+            let _ = writeln!(out, "[4/5] Keeping binary on disk (--keep-binary).");
+        }
     } else {
         let target_exe = PathBuf::from(&manifest.installed_exe);
         if let Err(err) = remove_installed_binary(
             &target_exe,
             &ctx.current_exe,
             ctx.enforce_windows_paths,
+            opts.verbose,
+            lang,
             out,
         ) {
             let _ = persist_manifest(&ctx.manifest_path(), &make_remaining_manifest(Vec::new()));
             return Err(err);
         }
     }
+    if !opts.verbose {
+        let del_label = match lang {
+            UiLang::En => "   Delete pacgate files",
+            UiLang::Fr => "   Supprimer les fichiers de pacgate",
+        };
+        let status = if opts.keep_binary {
+            lang.skipped()
+        } else {
+            lang.done()
+        };
+        let _ = writeln!(out, "{}", dot_row(del_label, status));
+    }
 
     // 5. Remove install manifest and clean empty tmp folder once every component is removed.
     let _ = fs::remove_file(ctx.manifest_path());
     let _ = fs::remove_dir(ctx.state_dir.join("tmp"));
-    let _ = writeln!(
-        out,
-        "[5/5] Removed install manifest {}.",
-        ctx.manifest_path().display()
-    );
+    if opts.verbose {
+        let _ = writeln!(
+            out,
+            "[5/5] Removed install manifest {}.",
+            ctx.manifest_path().display()
+        );
+    }
 
+    let mut wsl_restart_deferred = false;
     if wsl_mutated {
-        handle_wsl_restart(
+        let restarted = handle_wsl_restart(
             opts.restart_wsl,
             opts.no_restart_wsl,
             opts.yes,
             ctx.is_interactive,
+            opts.verbose,
+            lang,
+            &manifest.configured_wsl_distros,
             wsl,
             input,
             out,
         )?;
+        wsl_restart_deferred = !restarted;
     }
 
-    let _ = writeln!(out, "\nUninstall complete.");
+    if opts.verbose {
+        let _ = writeln!(out, "\nUninstall complete.");
+    } else {
+        let _ = writeln!(out);
+        match (wsl_restart_deferred, lang) {
+            (false, UiLang::En) => {
+                let _ = writeln!(
+                    out,
+                    "pacgate has been removed. Reopen your apps and terminals to finish."
+                );
+            }
+            (true, UiLang::En) => {
+                let _ = writeln!(
+                    out,
+                    "pacgate has been removed. Restart WSL when ready, then reopen your apps."
+                );
+            }
+            (false, UiLang::Fr) => {
+                let _ = writeln!(
+                    out,
+                    "pacgate est désinstallé. Fermez puis rouvrez vos applications."
+                );
+            }
+            (true, UiLang::Fr) => {
+                let _ = writeln!(
+                    out,
+                    "pacgate est désinstallé. Redémarrez WSL plus tard, puis rouvrez vos applications."
+                );
+            }
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1516,6 +2166,7 @@ where
 ///
 /// Uses the manifest port by default when neither an HKLM `ListenPort` lock nor an explicit
 /// CLI `--port` override is present, while still flagging policy/CLI port drift.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn run_status<E, T, Wsl, P, Out>(
     resolved: &ResolvedPolicy,
@@ -1534,6 +2185,41 @@ where
     P: LoopbackProbe,
     Out: Write,
 {
+    run_status_with_ui(
+        resolved,
+        cli_port_override,
+        ctx,
+        env_store,
+        scheduler,
+        wsl,
+        probe,
+        false,
+        UiLang::detect(),
+        out,
+    )
+}
+
+/// Executes `pacgate status` with explicit verbosity and UI language selection.
+#[allow(clippy::too_many_arguments)]
+pub fn run_status_with_ui<E, T, Wsl, P, Out>(
+    resolved: &ResolvedPolicy,
+    cli_port_override: Option<u16>,
+    ctx: &SetupContext,
+    env_store: &E,
+    scheduler: &T,
+    wsl: &Wsl,
+    probe: &P,
+    verbose: bool,
+    lang: UiLang,
+    out: &mut Out,
+) -> Result<ExitCode, SetupError>
+where
+    E: UserEnvStore,
+    T: TaskScheduler,
+    Wsl: WslController,
+    P: LoopbackProbe,
+    Out: Write,
+{
     let task_name = ctx.task_name();
     let manifest = load_manifest_if_exists(&ctx.manifest_path())?;
     let port = if resolved.locked.listen_port || cli_port_override.is_some() {
@@ -1543,53 +2229,22 @@ where
     };
     let expected_proxy = loopback_proxy_url(port);
     let mut healthy = true;
-
-    let _ = writeln!(out, "=== pacgate {} status ===", env!("CARGO_PKG_VERSION"));
+    let ver = env!("CARGO_PKG_VERSION");
 
     // 1. Policy & Manifest
-    let locked = resolved.locked.locked_names();
-    let _ = writeln!(
-        out,
-        "  Policy: listen=127.0.0.1:{port}, off_vpn={}, hklm_locks={}",
-        resolved.config.off_vpn_policy.as_str(),
-        if locked.is_empty() {
-            "none".to_owned()
-        } else {
-            locked.join(", ")
-        }
-    );
-
-    match manifest {
+    let exe_ok = match manifest {
         Some(ref m) => {
-            let exe_exists = Path::new(&m.installed_exe).is_file();
-            if !exe_exists {
+            let exists = Path::new(&m.installed_exe).is_file();
+            if !exists || m.port != port {
                 healthy = false;
             }
-            let _ = writeln!(
-                out,
-                "  [{}] Binary: {} (manifest port={})",
-                if exe_exists { "OK" } else { "MISSING" },
-                m.installed_exe,
-                m.port
-            );
-            if m.port != port {
-                healthy = false;
-                let _ = writeln!(
-                    out,
-                    "  [WARN] Manifest port ({}) differs from active policy/requested port ({port}); re-run 'pacgate install'.",
-                    m.port
-                );
-            }
+            exists && m.port == port
         }
         None => {
             healthy = false;
-            let _ = writeln!(
-                out,
-                "  [MISSING] Install manifest not found at {} (run 'pacgate install')",
-                ctx.manifest_path().display()
-            );
+            false
         }
-    }
+    };
 
     // 2. Scheduled Task
     let task_state = scheduler.query_task(&task_name)?;
@@ -1597,27 +2252,12 @@ where
     if !task_ok {
         healthy = false;
     }
-    let _ = writeln!(
-        out,
-        "  [{}] Scheduled Task '{task_name}': {task_state:?}",
-        if task_ok { "OK" } else { "WARN" }
-    );
 
     // 3. Loopback Listener
     let listening = probe.is_listening(port);
     if !listening {
         healthy = false;
     }
-    let _ = writeln!(
-        out,
-        "  [{}] Loopback listener 127.0.0.1:{port}: {}",
-        if listening { "OK" } else { "DOWN" },
-        if listening {
-            "LISTENING"
-        } else {
-            "NOT LISTENING"
-        }
-    );
 
     // 4. Windows User Environment
     let env_expected = manifest.as_ref().is_none_or(|m| m.env_managed);
@@ -1627,27 +2267,92 @@ where
     let http_ok = http_val.as_deref() == Some(expected_proxy.as_str());
     let https_ok = https_val.as_deref() == Some(expected_proxy.as_str());
     let no_ok = no_val.as_deref().is_some_and(has_default_no_proxy_entries);
-
-    if env_expected && !(http_ok && https_ok && no_ok) {
+    let env_ok = !env_expected || (http_ok && https_ok && no_ok);
+    if !env_ok {
         healthy = false;
     }
-    let env_tag = if !env_expected {
-        "INFO"
-    } else if http_ok && https_ok && no_ok {
-        "OK"
-    } else {
-        "WARN"
-    };
-    let _ = writeln!(
-        out,
-        "  [{env_tag}] HKCU\\Environment: HTTP_PROXY={}, HTTPS_PROXY={}, NO_PROXY={}",
-        http_val.as_deref().unwrap_or("<unset>"),
-        https_val.as_deref().unwrap_or("<unset>"),
-        no_val.as_deref().unwrap_or("<unset>")
-    );
 
     // 5. WSL2 Host & Distros
-    if wsl.is_available() {
+    let wsl_present = wsl.is_available();
+    let mut wsl_cfg_ok = true;
+    let mut wsl_distros_ok = true;
+    let mut checked_distros: Vec<String> = Vec::new();
+    let mut wsl_port_sync_pending = false;
+
+    if verbose {
+        let _ = writeln!(out, "=== pacgate {ver} status ===");
+        let locked = resolved.locked.locked_names();
+        let _ = writeln!(
+            out,
+            "  Policy: listen=127.0.0.1:{port}, off_vpn={}, hklm_locks={}",
+            resolved.config.off_vpn_policy.as_str(),
+            if locked.is_empty() {
+                "none".to_owned()
+            } else {
+                locked.join(", ")
+            }
+        );
+
+        match manifest {
+            Some(ref m) => {
+                let exe_exists = Path::new(&m.installed_exe).is_file();
+                let _ = writeln!(
+                    out,
+                    "  [{}] Binary: {} (manifest port={})",
+                    if exe_exists { "OK" } else { "MISSING" },
+                    m.installed_exe,
+                    m.port
+                );
+                if m.port != port {
+                    let _ = writeln!(
+                        out,
+                        "  [WARN] Manifest port ({}) differs from active policy/requested port ({port}); re-run 'pacgate install'.",
+                        m.port
+                    );
+                }
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "  [MISSING] Install manifest not found at {} (run 'pacgate install')",
+                    ctx.manifest_path().display()
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "  [{}] Scheduled Task '{task_name}': {task_state:?}",
+            if task_ok { "OK" } else { "WARN" }
+        );
+        let _ = writeln!(
+            out,
+            "  [{}] Loopback listener 127.0.0.1:{port}: {}",
+            if listening { "OK" } else { "DOWN" },
+            if listening {
+                "LISTENING"
+            } else {
+                "NOT LISTENING"
+            }
+        );
+
+        let env_tag = if !env_expected {
+            "INFO"
+        } else if http_ok && https_ok && no_ok {
+            "OK"
+        } else {
+            "WARN"
+        };
+        let _ = writeln!(
+            out,
+            "  [{env_tag}] HKCU\\Environment: HTTP_PROXY={}, HTTPS_PROXY={}, NO_PROXY={}",
+            http_val.as_deref().unwrap_or("<unset>"),
+            https_val.as_deref().unwrap_or("<unset>"),
+            no_val.as_deref().unwrap_or("<unset>")
+        );
+    }
+
+    if wsl_present {
         let ipv6_disabled = env_store.is_host_ipv6_disabled()?;
         let wsl_cfg = read_optional_file(&ctx.wslconfig_path())?
             .map(|c| inspect_wslconfig(&c))
@@ -1674,21 +2379,24 @@ where
         let cfg_ok = auto_proxy_ok && dns_ok && net_ok;
         if wsl_managed && !cfg_ok {
             healthy = false;
+            wsl_cfg_ok = false;
         }
-        let _ = writeln!(
-            out,
-            "  [{}] .wslconfig: networkingMode={}, dnsTunneling={}, autoProxy={} (host IPv6 disabled={ipv6_disabled})",
-            if cfg_ok {
-                "OK"
-            } else if wsl_managed {
-                "WARN"
-            } else {
-                "INFO"
-            },
-            wsl_cfg.networking_mode.as_deref().unwrap_or("<unset>"),
-            wsl_cfg.dns_tunneling.as_deref().unwrap_or("<unset>"),
-            wsl_cfg.auto_proxy.as_deref().unwrap_or("<unset>")
-        );
+        if verbose {
+            let _ = writeln!(
+                out,
+                "  [{}] .wslconfig: networkingMode={}, dnsTunneling={}, autoProxy={} (host IPv6 disabled={ipv6_disabled})",
+                if cfg_ok {
+                    "OK"
+                } else if wsl_managed {
+                    "WARN"
+                } else {
+                    "INFO"
+                },
+                wsl_cfg.networking_mode.as_deref().unwrap_or("<unset>"),
+                wsl_cfg.dns_tunneling.as_deref().unwrap_or("<unset>"),
+                wsl_cfg.auto_proxy.as_deref().unwrap_or("<unset>")
+            );
+        }
 
         let distros_to_check: Vec<String> = match manifest {
             Some(ref m) if !m.configured_wsl_distros.is_empty() => m.configured_wsl_distros.clone(),
@@ -1698,6 +2406,7 @@ where
             }
         };
         for distro in &distros_to_check {
+            checked_distros.push(distro.clone());
             let is_managed_distro = manifest.as_ref().is_some_and(|m| {
                 m.configured_wsl_distros
                     .iter()
@@ -1705,34 +2414,42 @@ where
             });
             match wsl.check_distro_proxy(distro, port) {
                 Ok(true) => {
-                    let _ = writeln!(
-                        out,
-                        "  [OK] WSL2 distro '{distro}': proxy configured for 127.0.0.1:{port}"
-                    );
+                    if verbose {
+                        let _ = writeln!(
+                            out,
+                            "  [OK] WSL2 distro '{distro}': proxy configured for 127.0.0.1:{port}"
+                        );
+                    }
                 }
                 Ok(false) => {
                     if is_managed_distro {
                         healthy = false;
+                        wsl_distros_ok = false;
                     }
-                    let _ = writeln!(
-                        out,
-                        "  [{}] WSL2 distro '{distro}': proxy config missing or drifted",
-                        if is_managed_distro { "WARN" } else { "INFO" }
-                    );
+                    if verbose {
+                        let _ = writeln!(
+                            out,
+                            "  [{}] WSL2 distro '{distro}': proxy config missing or drifted",
+                            if is_managed_distro { "WARN" } else { "INFO" }
+                        );
+                    }
                 }
                 Err(err) => {
                     if is_managed_distro {
                         healthy = false;
+                        wsl_distros_ok = false;
                     }
-                    let _ = writeln!(
-                        out,
-                        "  [{}] WSL2 distro '{distro}': health check failed ({err})",
-                        if is_managed_distro { "WARN" } else { "INFO" }
-                    );
+                    if verbose {
+                        let _ = writeln!(
+                            out,
+                            "  [{}] WSL2 distro '{distro}': health check failed ({err})",
+                            if is_managed_distro { "WARN" } else { "INFO" }
+                        );
+                    }
                 }
             }
         }
-    } else {
+    } else if verbose {
         let _ = writeln!(
             out,
             "  [INFO] WSL2: not installed or no distributions found"
@@ -1744,13 +2461,166 @@ where
         && m.wsl_configured_port != Some(port)
     {
         healthy = false;
-        let recorded = m
-            .wsl_configured_port
-            .map_or_else(|| "pending".to_owned(), |p| p.to_string());
+        wsl_port_sync_pending = true;
+        if verbose {
+            let recorded = m
+                .wsl_configured_port
+                .map_or_else(|| "pending".to_owned(), |p| p.to_string());
+            let _ = writeln!(
+                out,
+                "  [WARN] WSL2 distro port sync pending (manifest wsl_configured_port={recorded}, expected={port}); run 'pacgate install' to reconcile"
+            );
+        }
+    }
+
+    if !verbose {
         let _ = writeln!(
             out,
-            "  [WARN] WSL2 distro port sync pending (manifest wsl_configured_port={recorded}, expected={port}); run 'pacgate install' to reconcile"
+            "{}",
+            match lang {
+                UiLang::En => format!("pacgate Status (v{ver})"),
+                UiLang::Fr => format!("État de pacgate (v{ver})"),
+            }
         );
+        let _ = writeln!(out);
+
+        if manifest.is_none() && task_state == TaskState::NotInstalled && !listening {
+            match lang {
+                UiLang::En => {
+                    let _ = writeln!(out, "pacgate is not installed on your account yet.");
+                    let _ = writeln!(
+                        out,
+                        "To set it up, run 'install.cmd' from the pacgate package."
+                    );
+                }
+                UiLang::Fr => {
+                    let _ = writeln!(out, "pacgate n'est pas encore installé sur votre compte.");
+                    let _ = writeln!(
+                        out,
+                        "Pour l'installer, ouvrez 'install.cmd' depuis le paquet pacgate."
+                    );
+                }
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+
+        let (lbl_inst, lbl_task, lbl_run, lbl_net, lbl_wsl_base) = match lang {
+            UiLang::En => (
+                "  Installed on your account",
+                "  Automatic startup",
+                "  Running on your computer",
+                "  App network settings",
+                "  Linux",
+            ),
+            UiLang::Fr => (
+                "  Installé sur votre compte",
+                "  Lancement au démarrage",
+                "  Service actif sur votre poste",
+                "  Réglages réseau des applications",
+                "  Linux",
+            ),
+        };
+        let _ = writeln!(
+            out,
+            "{}",
+            dot_row(
+                lbl_inst,
+                if exe_ok {
+                    lang.ok()
+                } else {
+                    lang.needs_update()
+                }
+            )
+        );
+        let _ = writeln!(
+            out,
+            "{}",
+            dot_row(
+                lbl_task,
+                if task_ok {
+                    lang.ok()
+                } else {
+                    lang.needs_attention()
+                }
+            )
+        );
+        let _ = writeln!(
+            out,
+            "{}",
+            dot_row(lbl_run, if listening { lang.ok() } else { lang.stopped() })
+        );
+        let _ = writeln!(
+            out,
+            "{}",
+            dot_row(
+                lbl_net,
+                if env_ok {
+                    lang.ok()
+                } else {
+                    lang.needs_update()
+                }
+            )
+        );
+        if wsl_present {
+            let wsl_label = format_wsl_label(lang, &checked_distros, lbl_wsl_base);
+            let wsl_ok = wsl_cfg_ok && wsl_distros_ok && !wsl_port_sync_pending;
+            let _ = writeln!(
+                out,
+                "{}",
+                dot_row(
+                    &wsl_label,
+                    if wsl_ok {
+                        lang.ok()
+                    } else {
+                        lang.needs_update()
+                    }
+                )
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{}",
+                dot_row(
+                    &format!("{lbl_wsl_base} (WSL)"),
+                    lang.skipped_not_installed()
+                )
+            );
+        }
+        let _ = writeln!(out);
+        if healthy {
+            match lang {
+                UiLang::En => {
+                    let _ = writeln!(out, "Everything looks good.");
+                    let _ = writeln!(
+                        out,
+                        "Need technical details for IT? Run: pacgate status --verbose"
+                    );
+                }
+                UiLang::Fr => {
+                    let _ = writeln!(out, "Tout fonctionne correctement.");
+                    let _ = writeln!(out, "Détails pour le support : pacgate status --verbose");
+                }
+            }
+        } else {
+            match lang {
+                UiLang::En => {
+                    let _ = writeln!(out, "One or more items need attention.");
+                    let _ = writeln!(out, "Run 'pacgate install' to repair automatically.");
+                    let _ = writeln!(
+                        out,
+                        "Need technical details for IT? Run: pacgate status --verbose"
+                    );
+                }
+                UiLang::Fr => {
+                    let _ = writeln!(out, "Certains éléments demandent une vérification.");
+                    let _ = writeln!(
+                        out,
+                        "Relancez 'pacgate install' pour réparer automatiquement."
+                    );
+                    let _ = writeln!(out, "Détails pour le support : pacgate status --verbose");
+                }
+            }
+        }
     }
 
     Ok(if healthy {
@@ -1914,6 +2784,8 @@ fn remove_installed_binary<Out: Write>(
     target_exe: &Path,
     current_exe: &Path,
     enforce_windows_paths: bool,
+    verbose: bool,
+    lang: UiLang,
     out: &mut Out,
 ) -> Result<(), SetupError> {
     if enforce_windows_paths {
@@ -1928,17 +2800,21 @@ fn remove_installed_binary<Out: Write>(
     }
 
     if !target_exe.exists() {
-        let _ = writeln!(
-            out,
-            "[4/5] Binary already removed ({}).",
-            target_exe.display()
-        );
+        if verbose {
+            let _ = writeln!(
+                out,
+                "[4/5] Binary already removed ({}).",
+                target_exe.display()
+            );
+        }
         return Ok(());
     }
 
     let is_self = paths_refer_to_same_file(target_exe, current_exe);
     if !is_self && fs::remove_file(target_exe).is_ok() {
-        let _ = writeln!(out, "[4/5] Removed binary {}.", target_exe.display());
+        if verbose {
+            let _ = writeln!(out, "[4/5] Removed binary {}.", target_exe.display());
+        }
         if let Some(parent) = target_exe.parent() {
             let _ = fs::remove_dir(parent);
         }
@@ -1952,16 +2828,29 @@ fn remove_installed_binary<Out: Write>(
     match fs::rename(target_exe, &old_path) {
         Ok(()) => {
             if schedule_delete_on_reboot(&old_path).unwrap_or(false) {
+                if verbose {
+                    let _ = writeln!(
+                        out,
+                        "[4/5] Renamed running binary to {} and scheduled deletion on next reboot.",
+                        old_path.display()
+                    );
+                }
+            } else if verbose {
                 let _ = writeln!(
                     out,
-                    "[4/5] Renamed running binary to {} and scheduled deletion on next reboot.",
+                    "[4/5] Renamed running binary to {}; delete this file after exiting (or re-running install cleans it automatically).",
                     old_path.display()
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "[4/5] Renamed running binary to {}; delete this file after exiting (or re-running install cleans it automatically).",
-                    old_path.display()
+                    "{}",
+                    match lang {
+                        UiLang::En =>
+                            "   Note: one old file will finish cleaning up after you close this window.",
+                        UiLang::Fr =>
+                            "   Note : un ancien fichier pourra être supprimé après la fermeture de cette fenêtre.",
+                    }
                 );
             }
             Ok(())
@@ -2026,47 +2915,104 @@ fn has_default_no_proxy_entries(raw: &str) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_wsl_restart<Wsl: WslController, In: BufRead, Out: Write>(
     restart_wsl: bool,
     no_restart_wsl: bool,
     yes: bool,
     is_interactive: bool,
+    verbose: bool,
+    lang: UiLang,
+    distros: &[String],
     wsl: &Wsl,
     input: &mut In,
     out: &mut Out,
-) -> Result<(), SetupError> {
+) -> Result<bool, SetupError> {
     if restart_wsl {
         wsl.shutdown_wsl()?;
-        let _ = writeln!(out, "Restarted WSL2 (wsl --shutdown).");
-        return Ok(());
+        if verbose {
+            let _ = writeln!(out, "Restarted WSL2 (wsl --shutdown).");
+        } else {
+            let label = match lang {
+                UiLang::En => "   Restart WSL",
+                UiLang::Fr => "   Redémarrer WSL",
+            };
+            let _ = writeln!(out, "{}", dot_row(label, lang.done()));
+        }
+        return Ok(true);
     }
     if no_restart_wsl || yes || !is_interactive {
-        let _ = writeln!(
-            out,
-            "Note: run 'wsl --shutdown' to apply WSL2 changes to any currently running Linux shells."
-        );
-        return Ok(());
+        if verbose {
+            let _ = writeln!(
+                out,
+                "Note: run 'wsl --shutdown' to apply WSL2 changes to any currently running Linux shells."
+            );
+        }
+        return Ok(false);
     }
 
-    let _ = write!(
-        out,
-        "Restart WSL2 now ('wsl --shutdown') to apply changes? [y/N]: "
-    );
-    let _ = out.flush();
-    let mut answer = String::new();
-    if input.read_line(&mut answer).is_ok() {
-        let trimmed = answer.trim();
-        if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
-            wsl.shutdown_wsl()?;
-            let _ = writeln!(out, "Restarted WSL2 (wsl --shutdown).");
-            return Ok(());
+    if verbose {
+        let _ = write!(
+            out,
+            "Restart WSL2 now ('wsl --shutdown') to apply changes? [y/N]: "
+        );
+    } else {
+        let target = if distros.is_empty() {
+            "WSL".to_owned()
+        } else {
+            distros.join(", ")
+        };
+        let _ = writeln!(out);
+        match lang {
+            UiLang::En => {
+                let _ = writeln!(out, "   To apply these changes, WSL needs a quick restart.");
+                let _ = write!(
+                    out,
+                    "   Save any open work in {target} first. Restart now? [y/N]: "
+                );
+            }
+            UiLang::Fr => {
+                let _ = writeln!(out, "   Pour appliquer les réglages, WSL doit redémarrer.");
+                let _ = write!(
+                    out,
+                    "   Enregistrez votre travail dans {target}. Redémarrer ? [o/N] : "
+                );
+            }
         }
     }
-    let _ = writeln!(
-        out,
-        "Skipped WSL2 restart. Run 'wsl --shutdown' whenever you are ready."
-    );
-    Ok(())
+    let _ = out.flush();
+    let mut answer = String::new();
+    if input.read_line(&mut answer).is_ok()
+        && is_yes_answer(&answer, if verbose { UiLang::En } else { lang })
+    {
+        wsl.shutdown_wsl()?;
+        if verbose {
+            let _ = writeln!(out, "Restarted WSL2 (wsl --shutdown).");
+        } else {
+            let label = match lang {
+                UiLang::En => "   Restart WSL",
+                UiLang::Fr => "   Redémarrer WSL",
+            };
+            let _ = writeln!(out, "{}", dot_row(label, lang.done()));
+        }
+        return Ok(true);
+    }
+    if verbose {
+        let _ = writeln!(
+            out,
+            "Skipped WSL2 restart. Run 'wsl --shutdown' whenever you are ready."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{}",
+            match lang {
+                UiLang::En => "   Skipped. Restart WSL later whenever you are ready.",
+                UiLang::Fr => "   Ignoré. Vous pourrez redémarrer WSL plus tard.",
+            }
+        );
+    }
+    Ok(false)
 }
 
 fn wait_for_port_listening<P: LoopbackProbe>(probe: &P, port: u16, timeout: Duration) -> bool {
@@ -2673,6 +3619,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use crate::ui::UiLang;
     use pacgate_core::SecretBytes;
     use pacgate_core::error::{AuthError, DnsError, PacError, SetupError};
     use pacgate_core::policy::{CliOverrides, HklmPolicyOverrides, resolve_policy};
@@ -4875,6 +5822,7 @@ mod tests {
             yes: true,
             no_restart_wsl: true,
             skip_diagnose: true,
+            verbose: true,
             ..InstallCliOptions::default()
         };
         let resolved_8118 = resolve_policy(
@@ -4940,7 +5888,7 @@ mod tests {
 
         // `pacgate status` must surface the pending WSL port sync as unhealthy until reconciled.
         let mut status_out = Vec::new();
-        let status_code = run_status(
+        let status_code = super::run_status_with_ui(
             &resolved_3128,
             None,
             &ctx_cli,
@@ -4948,6 +5896,8 @@ mod tests {
             &sched,
             &wsl,
             &probe,
+            true,
+            UiLang::En,
             &mut status_out,
         )
         .expect("status");
@@ -5169,6 +6119,7 @@ mod tests {
             yes: true,
             no_restart_wsl: true,
             skip_diagnose: true,
+            verbose: true,
             ..InstallCliOptions::default()
         };
         assert_eq!(
@@ -5323,5 +6274,335 @@ mod tests {
         assert!(env.get("NO_PROXY").is_none());
         assert!(!ctx.wslconfig_path().exists());
         assert!(!ctx.manifest_path().exists());
+    }
+
+    struct FailingPac;
+    impl PacResolver for FailingPac {
+        fn resolve(&self, _url: &str, _force: bool) -> Result<PacResolution, PacError> {
+            Err(PacError::Unreachable {
+                code: 12167,
+                detail: "unable to download proxy auto-config script".to_owned(),
+            })
+        }
+
+        fn describe_config(&self) -> Result<IeProxySnapshot, PacError> {
+            Ok(IeProxySnapshot {
+                auto_detect: false,
+                auto_config_url: Some("https://pac.corp.example/proxy.pac".to_owned()),
+                static_proxy: None,
+                static_bypass: None,
+            })
+        }
+    }
+
+    #[test]
+    fn guided_setup_install_en_and_fr_hide_internals_and_accept_oui() {
+        let tmp = TempTestDir::new("guided_en_fr");
+        let mut ctx = make_ctx(&tmp.0);
+        ctx.is_interactive = true;
+        let exe = tmp.0.join("pacgate.exe");
+        fs::write(&exe, b"MZ-TEST").expect("write");
+        ctx.current_exe = exe;
+
+        let env = MockEnv::new(true);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl::with_ubuntu();
+        let probe = MockProbe(listening);
+        let resolved = resolve_policy(None, CliOverrides::default()).expect("3128");
+        let opts = InstallCliOptions::default();
+
+        // English fresh install via wrapper
+        let mut en_in = Cursor::new(b"y\n".to_vec());
+        let mut en_out = Vec::new();
+        let rc_en = super::run_install_with_ui(
+            &opts,
+            &resolved,
+            "test-os",
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &DummyPac,
+            DummyDns,
+            &DummyAuth,
+            UiLang::En,
+            true,
+            &mut en_in,
+            &mut en_out,
+        )
+        .expect("en install");
+        assert_eq!(rc_en, ExitCode::SUCCESS);
+        let en = String::from_utf8(en_out).expect("utf8");
+        assert!(en.contains("Welcome to pacgate Setup"));
+        assert!(en.contains("Check installer file"));
+        assert!(en.contains("Configure Linux (WSL: Ubuntu-26.04)"));
+        assert!(en.contains("Restart now? [y/N]: "));
+        assert!(en.contains("Test company network connection"));
+        assert!(en.contains("All set."));
+        for scary in [
+            "HKCU\\Environment",
+            "WM_SETTINGCHANGE",
+            "install-state.ini",
+            "dnsTunneling",
+            "token_bytes",
+            "SPNEGO",
+        ] {
+            assert!(
+                !en.contains(scary),
+                "unexpected technical text '{scary}' in EN output:\n{en}"
+            );
+        }
+        assert_eq!(wsl.shutdowns.load(Ordering::SeqCst), 1);
+
+        // French upgrade answering `oui` to [o/N]
+        let mut fr_in = Cursor::new(b"oui\n".to_vec());
+        let mut fr_out = Vec::new();
+        let rc_fr = super::run_install_with_ui(
+            &opts,
+            &resolved,
+            "test-os",
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &DummyPac,
+            DummyDns,
+            &DummyAuth,
+            UiLang::Fr,
+            true,
+            &mut fr_in,
+            &mut fr_out,
+        )
+        .expect("fr upgrade");
+        assert_eq!(rc_fr, ExitCode::SUCCESS);
+        let fr = String::from_utf8(fr_out).expect("utf8");
+        assert!(fr.contains("Mise à jour de pacgate"));
+        assert!(fr.contains("Redémarrer ? [o/N] : "));
+        assert!(fr.contains("Tout est prêt."));
+        assert!(!fr.contains("HKCU\\Environment"));
+        assert_eq!(wsl.shutdowns.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn guided_setup_install_surfaces_off_vpn_warning_and_verbose_keeps_diagnose() {
+        let tmp = TempTestDir::new("guided_warn_verbose");
+        let mut ctx = make_ctx(&tmp.0);
+        let exe = tmp.0.join("pacgate.exe");
+        fs::write(&exe, b"MZ-TEST").expect("write");
+        ctx.current_exe = exe;
+
+        let env = MockEnv::new(true);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let mut wsl = MockWsl::with_ubuntu();
+        wsl.available = false;
+        let probe = MockProbe(listening);
+        let resolved = resolve_policy(None, CliOverrides::default()).expect("3128");
+        let mut stdin = Cursor::new(Vec::new());
+
+        let mut warn_out = Vec::new();
+        let rc = super::run_install_with_ui(
+            &InstallCliOptions {
+                no_restart_wsl: true,
+                ..InstallCliOptions::default()
+            },
+            &resolved,
+            "test-os",
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &FailingPac,
+            DummyDns,
+            &DummyAuth,
+            UiLang::En,
+            false,
+            &mut stdin,
+            &mut warn_out,
+        )
+        .expect("off-vpn install");
+        assert_eq!(rc, ExitCode::SUCCESS);
+        let warn_text = String::from_utf8(warn_out).expect("utf8");
+        assert!(warn_text.contains("Check system readiness"));
+        assert!(warn_text.contains("Skipped (not installed)"));
+        assert!(warn_text.contains("Needs attention"));
+        assert!(warn_text.contains("You may be off VPN."));
+        assert!(!warn_text.contains("PAC UNREACHABLE"));
+        assert!(!warn_text.contains("All set."));
+
+        let mut verbose_out = Vec::new();
+        let rc_v = super::run_install_with_ui(
+            &InstallCliOptions {
+                no_restart_wsl: true,
+                verbose: true,
+                ..InstallCliOptions::default()
+            },
+            &resolved,
+            "test-os",
+            &ctx,
+            &env,
+            &sched,
+            &wsl,
+            &probe,
+            &FailingPac,
+            DummyDns,
+            &DummyAuth,
+            UiLang::Fr,
+            true,
+            &mut stdin,
+            &mut verbose_out,
+        )
+        .expect("verbose install");
+        assert_eq!(rc_v, ExitCode::SUCCESS);
+        let v_text = String::from_utf8(verbose_out).expect("utf8");
+        assert!(v_text.contains("=== Installing pacgate"));
+        assert!(v_text.contains("HKCU\\Environment"));
+        assert!(v_text.contains("PAC UNREACHABLE"));
+    }
+
+    #[test]
+    fn guided_setup_status_and_uninstall_support_en_and_fr() {
+        let tmp = TempTestDir::new("guided_status_uninstall");
+        let mut ctx = make_ctx(&tmp.0);
+        let exe = tmp.0.join("pacgate.exe");
+        fs::write(&exe, b"MZ-TEST").expect("write");
+        ctx.current_exe = exe;
+
+        let env = MockEnv::new(true);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl::with_ubuntu();
+        let probe = MockProbe(listening);
+        let resolved = resolve_policy(None, CliOverrides::default()).expect("3128");
+        let mut stdin = Cursor::new(Vec::new());
+
+        // Not installed status
+        let mut st_missing = Vec::new();
+        assert_eq!(
+            super::run_status_with_ui(
+                &resolved,
+                None,
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                false,
+                UiLang::Fr,
+                &mut st_missing,
+            )
+            .expect("status"),
+            ExitCode::FAILURE
+        );
+        assert!(
+            String::from_utf8(st_missing)
+                .expect("utf8")
+                .contains("pas encore installé")
+        );
+
+        // Install, then check healthy status in EN and FR
+        assert_eq!(
+            super::run_install_with_ui(
+                &InstallCliOptions {
+                    no_restart_wsl: true,
+                    skip_diagnose: true,
+                    ..InstallCliOptions::default()
+                },
+                &resolved,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                UiLang::En,
+                true,
+                &mut stdin,
+                &mut Vec::new(),
+            )
+            .expect("install"),
+            ExitCode::SUCCESS
+        );
+
+        let mut st_fr = Vec::new();
+        assert_eq!(
+            super::run_status_with_ui(
+                &resolved,
+                None,
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                false,
+                UiLang::Fr,
+                &mut st_fr,
+            )
+            .expect("status fr"),
+            ExitCode::SUCCESS
+        );
+        let st_fr_text = String::from_utf8(st_fr).expect("utf8");
+        assert!(st_fr_text.contains("Tout fonctionne correctement."));
+        assert!(st_fr_text.contains("pacgate status --verbose"));
+        assert!(!st_fr_text.contains("HKCU\\Environment"));
+
+        // French uninstall
+        let mut u_fr = Vec::new();
+        assert_eq!(
+            super::run_uninstall_with_ui(
+                &UninstallCliOptions {
+                    no_restart_wsl: true,
+                    ..UninstallCliOptions::default()
+                },
+                3128,
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                UiLang::Fr,
+                true,
+                &mut stdin,
+                &mut u_fr,
+            )
+            .expect("uninstall fr"),
+            ExitCode::SUCCESS
+        );
+        let u_fr_text = String::from_utf8(u_fr).expect("utf8");
+        assert!(u_fr_text.contains("Désinstallation de pacgate"));
+        assert!(u_fr_text.contains("Vérifier le fichier de désinstallation"));
+        assert!(u_fr_text.contains("pacgate est désinstallé."));
+
+        // Second uninstall when already removed
+        let mut u_en = Vec::new();
+        assert_eq!(
+            super::run_uninstall_with_ui(
+                &UninstallCliOptions::default(),
+                3128,
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                UiLang::En,
+                false,
+                &mut stdin,
+                &mut u_en,
+            )
+            .expect("uninstall empty"),
+            ExitCode::SUCCESS
+        );
+        assert!(
+            String::from_utf8(u_en)
+                .expect("utf8")
+                .contains("Nothing needed to be removed.")
+        );
     }
 }

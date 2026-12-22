@@ -8,6 +8,7 @@ mod cli;
 mod diagnose;
 mod logfile;
 mod setup;
+mod ui;
 
 use std::io;
 use std::process::ExitCode;
@@ -31,7 +32,7 @@ use crate::logfile::{
 };
 use crate::setup::{
     SetupContext, TcpLoopbackProbe, WinTaskScheduler, WinWslController, run_install,
-    run_start_only, run_status, run_uninstall,
+    run_start_only, run_status_with_ui, run_uninstall,
 };
 
 fn main() -> ExitCode {
@@ -126,7 +127,15 @@ fn main() -> ExitCode {
             ) {
                 Ok(code) => code,
                 Err(err) => {
-                    eprintln!("error: {err}");
+                    if opts.verbose {
+                        eprintln!("error: {err}");
+                    } else {
+                        ui::write_uninstall_error(
+                            &mut io::stderr().lock(),
+                            &err,
+                            ui::UiLang::detect(),
+                        );
+                    }
                     ExitCode::FAILURE
                 }
             };
@@ -134,7 +143,7 @@ fn main() -> ExitCode {
         RunMode::CheckUrl(_)
         | RunMode::Diagnose(_)
         | RunMode::Install(_)
-        | RunMode::Status
+        | RunMode::Status { .. }
         | RunMode::Serve => {}
     }
 
@@ -208,12 +217,20 @@ fn main() -> ExitCode {
             ) {
                 Ok(code) => code,
                 Err(err) => {
-                    eprintln!("error: {err}");
+                    if opts.verbose {
+                        eprintln!("error: {err}");
+                    } else {
+                        ui::write_install_error(
+                            &mut io::stderr().lock(),
+                            &err,
+                            ui::UiLang::detect(),
+                        );
+                    }
                     ExitCode::FAILURE
                 }
             };
         }
-        RunMode::Status => {
+        RunMode::Status { verbose } => {
             let ctx = match SetupContext::from_host_env() {
                 Ok(c) => c,
                 Err(err) => {
@@ -226,7 +243,7 @@ fn main() -> ExitCode {
             let wsl = WinWslController::new();
             let probe = TcpLoopbackProbe;
             let mut stdout = io::stdout().lock();
-            return match run_status(
+            return match run_status_with_ui(
                 &resolved,
                 cli_port_override,
                 &ctx,
@@ -234,6 +251,8 @@ fn main() -> ExitCode {
                 &scheduler,
                 &wsl,
                 &probe,
+                verbose,
+                ui::UiLang::detect(),
                 &mut stdout,
             ) {
                 Ok(code) => code,
