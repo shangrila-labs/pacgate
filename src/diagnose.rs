@@ -14,11 +14,28 @@ use pacgate_core::auth_guard::{assert_not_ntlm_token, inspect_token_mechanism};
 use pacgate_core::cname_cache::{CanonicalHost, CnameCache};
 use pacgate_core::error::{AuthError, PacError};
 use pacgate_core::log::redact_url_for_log;
-use pacgate_core::policy::{OffVpnPolicy, ResolvedPolicy};
+use pacgate_core::policy::{OffVpnPolicy, ResolvedPolicy, UserAgentMode};
 use pacgate_core::proxy_pin::{is_proxy_allowed, parse_literal_ip};
+use pacgate_core::setup::manifest::InstallManifest;
 use pacgate_core::traits::{
     AuthPackage, CnameResolver, KerberosAuth, PacResolver, PacSource, ProxyHop,
 };
+
+/// Applies non-locked `port` and `user_agent_mode` values from `install-state.ini` when the
+/// user did not explicitly override them on the `--diagnose` command line.
+pub fn apply_installed_manifest_defaults(
+    resolved: &mut ResolvedPolicy,
+    manifest: &InstallManifest,
+    cli_port_override: Option<u16>,
+    cli_user_agent_override: Option<UserAgentMode>,
+) {
+    if cli_port_override.is_none() && !resolved.locked.listen_port {
+        resolved.config.port = manifest.port;
+    }
+    if cli_user_agent_override.is_none() {
+        resolved.config.user_agent_mode = manifest.user_agent_mode;
+    }
+}
 
 /// Executes `--check-url <url>` and writes a concise human-readable route report to `out`.
 pub fn run_check_url<P, D, W>(
@@ -591,5 +608,87 @@ mod tests {
         let text = String::from_utf8(buf).expect("utf8");
         assert!(text.contains("198.51.100.10:8080"));
         assert!(text.contains("literal IP"));
+    }
+
+    #[test]
+    fn diagnose_uses_installed_manifest_defaults_without_overriding_cli_or_hklm() {
+        use pacgate_core::policy::{HklmPolicyOverrides, UserAgentMode};
+        use pacgate_core::setup::manifest::{InstallManifest, MANIFEST_SCHEMA_VERSION};
+        use pacgate_core::setup::wslconfig::WslConfigSnapshot;
+
+        let manifest = InstallManifest {
+            schema: MANIFEST_SCHEMA_VERSION,
+            installed_exe: r"C:\Users\dev\AppData\Local\Programs\pacgate\pacgate.exe".to_owned(),
+            port: 8118,
+            user_agent_mode: UserAgentMode::Curl,
+            managed_proxy_ports: vec![8118],
+            path_added_dir: None,
+            pending_path_added_dirs: Vec::new(),
+            env_managed: true,
+            orig_http_proxy: None,
+            orig_http_proxy_kind: None,
+            orig_https_proxy: None,
+            orig_https_proxy_kind: None,
+            orig_no_proxy: None,
+            orig_no_proxy_kind: None,
+            wslconfig_managed: false,
+            wslconfig_snapshot: WslConfigSnapshot::default(),
+            configured_wsl_distros: Vec::new(),
+            wsl_configured_port: None,
+        };
+
+        // 1. Unlocked, no CLI overrides -> manifest port and user_agent_mode apply.
+        let mut resolved = resolve_policy(None, CliOverrides::default()).expect("default");
+        super::apply_installed_manifest_defaults(&mut resolved, &manifest, None, None);
+        assert_eq!(resolved.config.port, 8118);
+        assert_eq!(resolved.config.user_agent_mode, UserAgentMode::Curl);
+
+        let mut buf = Vec::new();
+        let _ = run_diagnose(
+            &["https://service.ader.example/".to_owned()],
+            "test-os",
+            &resolved,
+            &StubPac,
+            StubDns {
+                calls: AtomicUsize::new(0),
+            },
+            &StubAuth,
+            &mut buf,
+        );
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(text.contains("Listen: 127.0.0.1:8118"));
+        assert!(text.contains("User-Agent Mode: curl (curl/8.14.1)"));
+
+        // 2. Explicit CLI overrides win over manifest.
+        let mut with_cli = resolve_policy(
+            None,
+            CliOverrides {
+                listen_port: Some(3129),
+                user_agent_mode: Some(UserAgentMode::Forward),
+                ..CliOverrides::default()
+            },
+        )
+        .expect("cli overrides");
+        super::apply_installed_manifest_defaults(
+            &mut with_cli,
+            &manifest,
+            Some(3129),
+            Some(UserAgentMode::Forward),
+        );
+        assert_eq!(with_cli.config.port, 3129);
+        assert_eq!(with_cli.config.user_agent_mode, UserAgentMode::Forward);
+
+        // 3. HKLM-locked ListenPort wins over manifest, while unlocked user_agent_mode still applies.
+        let mut with_hklm = resolve_policy(
+            Some(HklmPolicyOverrides {
+                listen_port: Some(3128),
+                ..HklmPolicyOverrides::default()
+            }),
+            CliOverrides::default(),
+        )
+        .expect("hklm");
+        super::apply_installed_manifest_defaults(&mut with_hklm, &manifest, None, None);
+        assert_eq!(with_hklm.config.port, 3128);
+        assert_eq!(with_hklm.config.user_agent_mode, UserAgentMode::Curl);
     }
 }

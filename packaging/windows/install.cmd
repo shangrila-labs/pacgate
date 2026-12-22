@@ -150,11 +150,11 @@ exit /b %RC%
 
 :detect_ui_lang
 set "FIRST_LANG="
-for /f "usebackq tokens=3" %%A in (`""%SystemRoot%\System32\reg.exe" query "HKCU\Control Panel\Desktop" /v PreferredUILanguages 2^>nul"`) do (
+for /f "usebackq tokens=3" %%A in (`""%SystemRoot%\System32\reg.exe" query "HKCU\Control Panel\Desktop" /v PreferredUILanguages" 2^>nul`) do (
     if not defined FIRST_LANG set "FIRST_LANG=%%A"
 )
 if not defined FIRST_LANG (
-    for /f "usebackq tokens=3" %%A in (`""%SystemRoot%\System32\reg.exe" query "HKCU\Control Panel\International" /v LocaleName 2^>nul"`) do (
+    for /f "usebackq tokens=3" %%A in (`""%SystemRoot%\System32\reg.exe" query "HKCU\Control Panel\International" /v LocaleName" 2^>nul`) do (
         if not defined FIRST_LANG set "FIRST_LANG=%%A"
     )
 )
