@@ -24,7 +24,7 @@ use crate::http::{
     parse_response_head, read_head, strip_hop_by_hop_headers,
 };
 use crate::log::{LogLevel, Logger, redact_url_for_log};
-use crate::policy::{OffVpnPolicy, ProxyConfig};
+use crate::policy::{DEFAULT_CURL_USER_AGENT, OffVpnPolicy, ProxyConfig, UserAgentMode};
 use crate::proxy_pin::{is_forbidden_target_host, is_proxy_allowed, parse_literal_ip};
 use crate::traits::{
     AuthPackage, AuthSession, CnameResolver, Dialer, KerberosAuth, PacResolver, ProxyHop,
@@ -515,7 +515,8 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
             RequestTarget::AbsoluteHttp { path_and_query, .. } => path_and_query.as_str(),
             RequestTarget::Connect { .. } => "/",
         };
-        let req_bytes = build_plain_http_request_head(req, path_and_query, None, false);
+        let req_bytes =
+            build_plain_http_request_head(req, path_and_query, None, false, UserAgentMode::Forward);
         if upstream.write_all(&req_bytes).is_err() {
             let _ =
                 write_tcp_error_response(client, 502, "Bad Gateway", Some("upstream-write-failed"));
@@ -766,6 +767,7 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
                     &req.target.authority(),
                     &req.headers,
                     current_auth_header.as_ref().map(|s| s.as_str()),
+                    self.config.user_agent_mode,
                 );
                 let head_len = head_bytes.len() as u64;
                 let write_res = upstream.write_all(&head_bytes);
@@ -824,6 +826,7 @@ impl<P: PacResolver, D: CnameResolver, A: KerberosAuth> ProxyEngine<P, D, A> {
                     full_uri,
                     current_auth_header.as_ref().map(|s| s.as_str()),
                     keep_alive_for_auth,
+                    self.config.user_agent_mode,
                 );
                 let head_len = head_bytes.len() as u64;
                 let write_res = upstream.write_all(&head_bytes);
@@ -1422,12 +1425,16 @@ fn build_connect_request(
     authority: &str,
     client_headers: &[HttpHeader],
     negotiate_b64: Option<&str>,
+    user_agent_mode: UserAgentMode,
 ) -> Vec<u8> {
-    let user_agent = client_headers
-        .iter()
-        .find(|h| h.name.eq_ignore_ascii_case("user-agent"))
-        .map(|h| h.value.as_slice())
-        .filter(|v| !v.is_empty());
+    let user_agent = match user_agent_mode {
+        UserAgentMode::Forward => client_headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("user-agent"))
+            .map(|h| h.value.as_slice())
+            .filter(|v| !v.is_empty()),
+        UserAgentMode::Curl => Some(DEFAULT_CURL_USER_AGENT.as_bytes()),
+    };
 
     let mut out = Vec::with_capacity(
         256 + user_agent.map_or(0, |v| v.len().saturating_add(14))
@@ -1751,6 +1758,7 @@ fn build_plain_http_request_head(
     request_target: &str,
     negotiate_b64: Option<&str>,
     keep_alive_for_auth: bool,
+    user_agent_mode: UserAgentMode,
 ) -> Vec<u8> {
     let cleaned = strip_hop_by_hop_headers(&req.headers);
     let mut out = Vec::with_capacity(512 + negotiate_b64.map_or(0, str::len));
@@ -1769,14 +1777,21 @@ fn build_plain_http_request_head(
     };
     let _ = write!(out, "Host: {host_hdr}\r\n");
 
+    let override_ua = user_agent_mode == UserAgentMode::Curl;
     for h in cleaned {
         if h.name.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        if override_ua && h.name.eq_ignore_ascii_case("user-agent") {
             continue;
         }
         out.extend_from_slice(h.name.as_bytes());
         out.extend_from_slice(b": ");
         out.extend_from_slice(&h.value);
         out.extend_from_slice(b"\r\n");
+    }
+    if override_ua {
+        let _ = write!(out, "User-Agent: {DEFAULT_CURL_USER_AGENT}\r\n");
     }
     if let Some(b64) = negotiate_b64 {
         let _ = write!(out, "Proxy-Authorization: Negotiate {b64}\r\n");

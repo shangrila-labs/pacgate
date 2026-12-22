@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use pacgate_core::log::LogLevel;
-use pacgate_core::policy::CliOverrides;
+use pacgate_core::policy::{CliOverrides, UserAgentMode};
 use pacgate_core::proxy_pin::parse_proxy_pin_list;
 use pacgate_core::setup::env_block::is_internal_wsl_distro;
 use pacgate_core::setup::{WslDistroTarget, WslNetworkingChoice};
@@ -34,6 +34,8 @@ pub struct InstallCliOptions {
     pub yes: bool,
     pub dry_run: bool,
     pub skip_diagnose: bool,
+    pub verbose: bool,
+    pub user_agent_mode: Option<UserAgentMode>,
 }
 
 /// Options parsed for `pacgate uninstall`.
@@ -46,6 +48,7 @@ pub struct UninstallCliOptions {
     pub no_restart_wsl: bool,
     pub yes: bool,
     pub dry_run: bool,
+    pub verbose: bool,
 }
 
 /// Selected CLI execution mode.
@@ -62,7 +65,7 @@ pub enum RunMode {
     /// Revert per-user installation using `install-state.ini`.
     Uninstall(UninstallCliOptions),
     /// Inspect health of installed binary, Scheduled Task, listener, User env, and WSL.
-    Status,
+    Status { verbose: bool },
     /// Print version string and exit.
     Version,
     /// Print usage text and exit.
@@ -88,7 +91,7 @@ USAGE:\n\
     pacgate [OPTIONS]\n\
     pacgate install [INSTALL_OPTIONS]\n\
     pacgate uninstall [UNINSTALL_OPTIONS]\n\
-    pacgate status [-p, --port <1..65535>]\n\
+    pacgate status [-p, --port <1..65535>] [--verbose]\n\
     pacgate --check-url <URL> [OPTIONS]\n\
     pacgate --diagnose [URL...] [OPTIONS]\n\
 \n\
@@ -99,6 +102,7 @@ PROXY & DIAGNOSTIC OPTIONS:\n\
                                     empty by default to follow live Windows PAC verbatim)\n\
         --allow-direct-off-vpn      Route DIRECT when PAC is unreachable (rejected if locked\n\
                                     by HKLM\\SOFTWARE\\Policies\\pacgate)\n\
+        --user-agent <MODE>         Upstream proxy User-Agent: forward | curl (default: forward)\n\
         --log-level <LEVEL>         Log verbosity: error, warn, info, debug (default: info)\n\
         --log-file <PATH>           Rotating log file path (default on Windows:\n\
                                     %LOCALAPPDATA%\\pacgate\\logs\\pacgate.log)\n\
@@ -114,6 +118,8 @@ INSTALL OPTIONS (`pacgate install`):\n\
         --start-only                Start an existing stopped logon task and exit\n\
         --rollback-on-failure       Restore prior managed state if a migration/upgrade fails\n\
     -p, --port <1..65535>           Loopback proxy port (subject to HKLM GPO locks)\n\
+        --user-agent <MODE>         Upstream proxy User-Agent: forward | curl (default: keep\n\
+                                    existing on upgrade, or forward on fresh install)\n\
         --no-path                   Do not add install directory to Windows User PATH\n\
         --no-env                    Do not set HKCU\\Environment proxy variables\n\
         --no-wsl                    Do not update .wslconfig or WSL2 Linux distros\n\
@@ -124,6 +130,7 @@ INSTALL OPTIONS (`pacgate install`):\n\
     -y, --yes                       Non-interactive mode (no prompts)\n\
         --dry-run                   Print planned actions without making changes\n\
         --skip-diagnose             Skip post-install PAC/Kerberos diagnostics\n\
+        --verbose                   Show detailed technical output and full diagnostics\n\
 \n\
 UNINSTALL OPTIONS (`pacgate uninstall`):\n\
         --keep-binary               Revert config and task without deleting pacgate.exe\n\
@@ -133,6 +140,7 @@ UNINSTALL OPTIONS (`pacgate uninstall`):\n\
         --no-restart-wsl            Do not prompt or run 'wsl --shutdown'\n\
     -y, --yes                       Non-interactive mode (no prompts)\n\
         --dry-run                   Print planned uninstall actions without making changes\n\
+        --verbose                   Show detailed technical output\n\
 \n\
 GENERAL:\n\
     -V, --version                   Print version and platform\n\
@@ -211,6 +219,12 @@ where
         if let Some(val) = take_option_value(&items, &mut i, "", "--allowed-proxies")? {
             let rules = parse_proxy_pin_list(&val).map_err(|e| e.to_string())?;
             overrides.allowed_proxies = Some(rules);
+            continue;
+        }
+
+        if let Some(val) = take_option_value(&items, &mut i, "", "--user-agent")? {
+            let mode = UserAgentMode::parse(&val).map_err(|e| e.to_string())?;
+            overrides.user_agent_mode = Some(mode);
             continue;
         }
 
@@ -344,9 +358,21 @@ fn parse_install_args(items: &[String]) -> Result<ParsedCli, String> {
             i = i.saturating_add(1);
             continue;
         }
+        if arg == "--verbose" {
+            opts.verbose = true;
+            i = i.saturating_add(1);
+            continue;
+        }
 
         if let Some(val) = take_option_value(items, &mut i, "-p", "--port")? {
             overrides.listen_port = Some(parse_port_value(&val)?);
+            continue;
+        }
+
+        if let Some(val) = take_option_value(items, &mut i, "", "--user-agent")? {
+            let mode = UserAgentMode::parse(&val).map_err(|e| e.to_string())?;
+            opts.user_agent_mode = Some(mode);
+            overrides.user_agent_mode = Some(mode);
             continue;
         }
 
@@ -448,6 +474,11 @@ fn parse_uninstall_args(items: &[String]) -> Result<ParsedCli, String> {
             i = i.saturating_add(1);
             continue;
         }
+        if arg == "--verbose" {
+            opts.verbose = true;
+            i = i.saturating_add(1);
+            continue;
+        }
 
         return Err(format!(
             "unknown 'uninstall' argument '{arg}' (use --help for usage)"
@@ -469,6 +500,7 @@ fn parse_uninstall_args(items: &[String]) -> Result<ParsedCli, String> {
 
 fn parse_status_args(items: &[String]) -> Result<ParsedCli, String> {
     let mut overrides = CliOverrides::default();
+    let mut verbose = false;
     let mut i = 0usize;
 
     while i < items.len() {
@@ -482,6 +514,11 @@ fn parse_status_args(items: &[String]) -> Result<ParsedCli, String> {
         if arg == "-V" || arg == "--version" {
             return Ok(simple_parsed(RunMode::Version));
         }
+        if arg == "--verbose" {
+            verbose = true;
+            i = i.saturating_add(1);
+            continue;
+        }
         if let Some(val) = take_option_value(items, &mut i, "-p", "--port")? {
             overrides.listen_port = Some(parse_port_value(&val)?);
             continue;
@@ -493,7 +530,7 @@ fn parse_status_args(items: &[String]) -> Result<ParsedCli, String> {
     }
 
     Ok(ParsedCli {
-        mode: RunMode::Status,
+        mode: RunMode::Status { verbose },
         overrides,
         log_file: None,
         disable_log_file: false,
@@ -568,6 +605,7 @@ mod tests {
     use std::path::PathBuf;
 
     use pacgate_core::log::LogLevel;
+    use pacgate_core::policy::UserAgentMode;
     use pacgate_core::setup::{WslDistroTarget, WslNetworkingChoice};
 
     use super::{
@@ -576,11 +614,19 @@ mod tests {
 
     #[test]
     fn parses_defaults_and_serve_flags() {
-        let parsed = parse_args(["--port", "8118", "--allow-direct-off-vpn", "--log-stderr"])
-            .expect("parse");
+        let parsed = parse_args([
+            "--port",
+            "8118",
+            "--allow-direct-off-vpn",
+            "--user-agent",
+            "curl",
+            "--log-stderr",
+        ])
+        .expect("parse");
         assert_eq!(parsed.mode, RunMode::Serve);
         assert_eq!(parsed.overrides.listen_port, Some(8118));
         assert!(parsed.overrides.allow_direct_off_vpn);
+        assert_eq!(parsed.overrides.user_agent_mode, Some(UserAgentMode::Curl));
         assert!(parsed.log_stderr);
     }
 
@@ -589,6 +635,7 @@ mod tests {
         let parsed = parse_args([
             "--port=3129",
             "--allowed-proxies=.corp.example,10.0.0.0/8",
+            "--user-agent=forward",
             "--log-level=debug",
             "--log-file=/tmp/pacgate.log",
         ])
@@ -597,6 +644,10 @@ mod tests {
         assert_eq!(
             parsed.overrides.allowed_proxies.as_ref().map(Vec::len),
             Some(2)
+        );
+        assert_eq!(
+            parsed.overrides.user_agent_mode,
+            Some(UserAgentMode::Forward)
         );
         assert_eq!(parsed.overrides.log_level, Some(LogLevel::Debug));
         assert!(parsed.log_file.is_some());
@@ -635,6 +686,7 @@ mod tests {
         assert_eq!(ok.mode, RunMode::CheckUrl("https://github.com/".to_owned()));
 
         assert!(parse_args(["--port", "0"]).is_err());
+        assert!(parse_args(["--user-agent", "edge"]).is_err());
         assert!(parse_args(["--unknown"]).is_err());
         assert!(parse_args(["--check-url", "ftp://example.com"]).is_err());
         assert!(parse_args(["--check-url", "https://a.test/", "--diagnose"]).is_err());
@@ -648,6 +700,8 @@ mod tests {
             r"C:\Users\dev\Applications",
             "--port",
             "3129",
+            "--user-agent",
+            "curl",
             "--no-path",
             "--wsl-distro",
             "Ubuntu-26.04",
@@ -659,6 +713,7 @@ mod tests {
         ])
         .expect("install");
         assert_eq!(inst.overrides.listen_port, Some(3129));
+        assert_eq!(inst.overrides.user_agent_mode, Some(UserAgentMode::Curl));
         assert_eq!(
             inst.mode,
             RunMode::Install(InstallCliOptions {
@@ -676,15 +731,19 @@ mod tests {
                 yes: true,
                 dry_run: true,
                 skip_diagnose: true,
+                verbose: false,
+                user_agent_mode: Some(UserAgentMode::Curl),
             })
         );
 
-        let start_only = parse_args(["install", "--start-only", "--yes"]).expect("start-only");
+        let start_only =
+            parse_args(["install", "--start-only", "--yes", "--verbose"]).expect("start-only");
         assert_eq!(
             start_only.mode,
             RunMode::Install(InstallCliOptions {
                 start_only: true,
                 yes: true,
+                verbose: true,
                 ..InstallCliOptions::default()
             })
         );
@@ -716,6 +775,7 @@ mod tests {
             "--no-restart-wsl",
             "-y",
             "--dry-run",
+            "--verbose",
         ])
         .expect("uninstall");
         assert_eq!(
@@ -728,18 +788,23 @@ mod tests {
                 no_restart_wsl: true,
                 yes: true,
                 dry_run: true,
+                verbose: true,
             })
         );
 
         let st = parse_args(["status", "-p", "8118"]).expect("status");
-        assert_eq!(st.mode, RunMode::Status);
+        assert_eq!(st.mode, RunMode::Status { verbose: false });
         assert_eq!(st.overrides.listen_port, Some(8118));
+
+        let st_v = parse_args(["status", "--verbose"]).expect("status verbose");
+        assert_eq!(st_v.mode, RunMode::Status { verbose: true });
 
         // Conflicting and unsafe options are rejected cleanly.
         assert!(parse_args(["install", "--in-place", "--install-dir", r"C:\a"]).is_err());
         assert!(parse_args(["install", "--restart-wsl", "--no-restart-wsl"]).is_err());
         assert!(parse_args(["install", "--wsl-distro", "docker-desktop"]).is_err());
         assert!(parse_args(["install", "--allow-direct-off-vpn"]).is_err());
+        assert!(parse_args(["install", "--user-agent", "bogus"]).is_err());
         assert!(parse_args(["uninstall", "--restart-wsl", "--no-restart-wsl"]).is_err());
         assert!(parse_args(["status", "--unknown"]).is_err());
     }

@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.0](https://github.com/shangrila-labs/pacgate/compare/pacgate-v0.2.2...pacgate-v0.3.0) (2026-12-22)
+
+
+### Features
+
+* add --user-agent &lt;forward|curl&gt; setup and runtime option ([e985a32](https://github.com/shangrila-labs/pacgate/commit/e985a32955f4cb7931e37b8359b61073642d86dd))
+* add --user-agent &lt;forward|curl&gt; setup and runtime option ([d9695ff](https://github.com/shangrila-labs/pacgate/commit/d9695ff94bfc45a693092af4860ceb5f98180a15))
+* add friendly EN/FR Guided Setup output with --verbose ([0fa35d6](https://github.com/shangrila-labs/pacgate/commit/0fa35d624a90ab4a0e9522e80d7030814f98bc47))
+* add friendly EN/FR Guided Setup output with --verbose ([8e96979](https://github.com/shangrila-labs/pacgate/commit/8e96979869a86bdcb44224be6a8c5b92e74b746d)), closes [#26](https://github.com/shangrila-labs/pacgate/issues/26)
+
+
+### Bug Fixes
+
+* keep port-drift warnings and deferred WSL restart hints visible ([75524c8](https://github.com/shangrila-labs/pacgate/commit/75524c88d5e29176f8230a0491855ff49d194358))
+* point off-VPN retry to --diagnose and distinguish WSL shutdown errors ([bfd7b05](https://github.com/shangrila-labs/pacgate/commit/bfd7b05067c356652bb99341f368e36963c076b1))
+
 ## [0.2.2](https://github.com/shangrila-labs/pacgate/compare/pacgate-v0.2.1...pacgate-v0.2.2) (2026-12-17)
 
 

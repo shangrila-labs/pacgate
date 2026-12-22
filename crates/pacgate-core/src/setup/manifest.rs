@@ -9,6 +9,7 @@
 use std::fmt::Write as _;
 
 use crate::error::SetupError;
+use crate::policy::UserAgentMode;
 
 use super::EnvValueKind;
 use super::env_block::validate_wsl_distro_name;
@@ -30,6 +31,8 @@ pub struct InstallManifest {
     pub schema: u32,
     pub installed_exe: String,
     pub port: u16,
+    /// Configured upstream `User-Agent` mode passed to the Scheduled Task (defaults to `Forward`).
+    pub user_agent_mode: UserAgentMode,
     /// Loopback proxy ports written (or in-flight during an interrupted port upgrade) to
     /// `HKCU\Environment` (`HTTP_PROXY`/`HTTPS_PROXY`), so uninstall cleanly reverts all
     /// managed endpoints even across chained interrupted port changes.
@@ -87,6 +90,9 @@ impl InstallManifest {
         let _ = writeln!(out, "schema={}", self.schema);
         write_escaped_kv(&mut out, "installed_exe", &self.installed_exe)?;
         let _ = writeln!(out, "port={}", self.port);
+        if self.user_agent_mode == UserAgentMode::Curl {
+            let _ = writeln!(out, "user_agent_mode={}", self.user_agent_mode.as_str());
+        }
         if !self.managed_proxy_ports.is_empty() {
             let joined = self
                 .managed_proxy_ports
@@ -152,6 +158,7 @@ impl InstallManifest {
         let mut schema: Option<u32> = None;
         let mut installed_exe: Option<String> = None;
         let mut port: Option<u16> = None;
+        let mut user_agent_mode = UserAgentMode::Forward;
         let mut managed_proxy_ports: Vec<u16> = Vec::new();
         let mut path_added_dir: Option<String> = None;
         let mut pending_path_added_dirs: Vec<String> = Vec::new();
@@ -205,6 +212,11 @@ impl InstallManifest {
                         return Err(SetupError::InvalidPort(0));
                     }
                     port = Some(p);
+                }
+                "user_agent_mode" => {
+                    user_agent_mode = UserAgentMode::parse(&val).map_err(|_| {
+                        SetupError::ManifestCorrupt(format!("invalid user_agent_mode '{val}'"))
+                    })?;
                 }
                 "managed_proxy_ports" => {
                     managed_proxy_ports.clear();
@@ -303,6 +315,7 @@ impl InstallManifest {
             schema,
             installed_exe,
             port,
+            user_agent_mode,
             managed_proxy_ports,
             path_added_dir,
             pending_path_added_dirs,
@@ -388,6 +401,7 @@ impl InstallManifest {
             schema: MANIFEST_SCHEMA_VERSION,
             installed_exe: next.installed_exe.clone(),
             port: next.port,
+            user_agent_mode: next.user_agent_mode,
             managed_proxy_ports: next.managed_proxy_ports.clone(),
             path_added_dir,
             pending_path_added_dirs: next.pending_path_added_dirs.clone(),
@@ -482,6 +496,7 @@ fn unescape_val(raw: &str) -> Result<String, SetupError> {
 #[cfg(test)]
 mod tests {
     use super::{InstallManifest, MANIFEST_SCHEMA_VERSION};
+    use crate::policy::UserAgentMode;
     use crate::setup::EnvValueKind;
     use crate::setup::wslconfig::WslConfigSnapshot;
 
@@ -491,6 +506,7 @@ mod tests {
             schema: MANIFEST_SCHEMA_VERSION,
             installed_exe: r"C:\Users\dev\AppData\Local\Programs\pacgate\pacgate.exe".to_owned(),
             port: 8118,
+            user_agent_mode: UserAgentMode::Curl,
             managed_proxy_ports: vec![3128, 8118],
             path_added_dir: Some(r"C:\Users\dev\AppData\Local\Programs\pacgate".to_owned()),
             pending_path_added_dirs: vec![
@@ -517,6 +533,7 @@ mod tests {
         };
 
         let text = m.serialize().expect("serialize");
+        assert!(text.contains("user_agent_mode=curl\n"));
         let parsed = InstallManifest::parse(&text).expect("parse");
         assert_eq!(parsed, m);
     }
@@ -527,6 +544,7 @@ mod tests {
             schema: MANIFEST_SCHEMA_VERSION,
             installed_exe: r"C:\Users\dev\AppData\Local\Programs\pacgate\pacgate.exe".to_owned(),
             port: 3128,
+            user_agent_mode: UserAgentMode::Forward,
             managed_proxy_ports: vec![3128],
             path_added_dir: Some(r"C:\Users\dev\AppData\Local\Programs\pacgate".to_owned()),
             pending_path_added_dirs: Vec::new(),
@@ -555,6 +573,7 @@ mod tests {
             schema: MANIFEST_SCHEMA_VERSION,
             installed_exe: r"C:\Users\dev\AppData\Local\Programs\pacgate\pacgate.exe".to_owned(),
             port: 3129,
+            user_agent_mode: UserAgentMode::Curl,
             managed_proxy_ports: vec![3129],
             path_added_dir: None,
             pending_path_added_dirs: Vec::new(),
@@ -579,6 +598,7 @@ mod tests {
 
         let merged = original.merge_for_upgrade(&second_run);
         assert_eq!(merged.port, 3129);
+        assert_eq!(merged.user_agent_mode, UserAgentMode::Curl);
         assert_eq!(merged.path_added_dir, original.path_added_dir);
         assert_eq!(
             merged.orig_http_proxy.as_deref(),
@@ -613,5 +633,14 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            InstallManifest::parse(
+                "schema=1\ninstalled_exe=C:\\a.exe\nport=3128\nuser_agent_mode=edge\n"
+            )
+            .is_err()
+        );
+        let legacy = InstallManifest::parse("schema=1\ninstalled_exe=C:\\\\a.exe\nport=3128\n")
+            .expect("legacy manifest without user_agent_mode");
+        assert_eq!(legacy.user_agent_mode, UserAgentMode::Forward);
     }
 }

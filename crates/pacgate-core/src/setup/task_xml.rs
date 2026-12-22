@@ -4,7 +4,7 @@
 //! per-user headless `pacgate` logon task (`conhost.exe --headless`).
 
 use crate::error::SetupError;
-use crate::policy::DEFAULT_LISTEN_PORT;
+use crate::policy::{DEFAULT_LISTEN_PORT, UserAgentMode};
 
 const MAX_WINDOWS_PATH_CHARS: usize = 512;
 
@@ -76,6 +76,7 @@ pub fn render_scheduled_task_xml(
     user_id: &str,
     exe_path: &str,
     port: u16,
+    user_agent_mode: UserAgentMode,
 ) -> Result<String, SetupError> {
     if port == 0 {
         return Err(SetupError::InvalidPort(port));
@@ -90,11 +91,13 @@ pub fn render_scheduled_task_xml(
 
     let user_xml = xml_escape(user_trimmed);
     let exe_trimmed = exe_path.trim();
-    let args_plain = if port == DEFAULT_LISTEN_PORT {
-        format!("--headless \"{exe_trimmed}\"")
-    } else {
-        format!("--headless \"{exe_trimmed}\" --port {port}")
-    };
+    let mut args_plain = format!("--headless \"{exe_trimmed}\"");
+    if port != DEFAULT_LISTEN_PORT {
+        args_plain.push_str(&format!(" --port {port}"));
+    }
+    if user_agent_mode == UserAgentMode::Curl {
+        args_plain.push_str(" --user-agent curl");
+    }
     let args_xml = xml_escape(&args_plain);
 
     Ok(format!(
@@ -187,6 +190,7 @@ mod tests {
         encode_task_xml_utf16le, render_scheduled_task_xml, validate_windows_exe_path,
         validate_windows_install_dir,
     };
+    use crate::policy::UserAgentMode;
 
     #[test]
     fn validates_local_windows_paths_and_rejects_unc_traversal_and_quotes() {
@@ -207,11 +211,12 @@ mod tests {
     }
 
     #[test]
-    fn renders_escaped_least_privilege_task_xml_with_optional_port() {
+    fn renders_escaped_least_privilege_task_xml_with_optional_port_and_user_agent() {
         let xml_default = render_scheduled_task_xml(
             r"CORP\alice&bob",
             r"C:\Users\alice&bob\AppData\Local\Programs\pacgate\pacgate.exe",
             3128,
+            UserAgentMode::Forward,
         )
         .expect("default task xml");
         assert!(xml_default.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#));
@@ -223,15 +228,32 @@ mod tests {
             "<Arguments>--headless &quot;C:\\Users\\alice&amp;bob\\AppData\\Local\\Programs\\pacgate\\pacgate.exe&quot;</Arguments>"
         ));
         assert!(!xml_default.contains("--port"));
+        assert!(!xml_default.contains("--user-agent"));
 
         let xml_custom = render_scheduled_task_xml(
             r"CORP\alice",
             r"C:\Users\alice\Applications\pacgate.exe",
             8118,
+            UserAgentMode::Curl,
         )
-        .expect("custom port xml");
-        assert!(xml_custom.contains("--port 8118</Arguments>"));
-        assert!(render_scheduled_task_xml(r"CORP\alice", r"C:\pacgate.exe", 0).is_err());
+        .expect("custom port and curl user-agent xml");
+        assert!(xml_custom.contains("--port 8118 --user-agent curl</Arguments>"));
+
+        let xml_curl_default_port = render_scheduled_task_xml(
+            r"CORP\alice",
+            r"C:\Users\alice\Applications\pacgate.exe",
+            3128,
+            UserAgentMode::Curl,
+        )
+        .expect("default port and curl user-agent xml");
+        assert!(xml_curl_default_port.contains(
+            "<Arguments>--headless &quot;C:\\Users\\alice\\Applications\\pacgate.exe&quot; --user-agent curl</Arguments>"
+        ));
+
+        assert!(
+            render_scheduled_task_xml(r"CORP\alice", r"C:\pacgate.exe", 0, UserAgentMode::Forward)
+                .is_err()
+        );
     }
 
     #[test]
@@ -240,6 +262,7 @@ mod tests {
             r"CORP\Élodie",
             r"C:\Users\Élodie\AppData\Local\Programs\pacgate\pacgate.exe",
             3128,
+            UserAgentMode::Forward,
         )
         .expect("accented task xml");
         let encoded = encode_task_xml_utf16le(&xml);

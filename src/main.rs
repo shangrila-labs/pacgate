@@ -8,6 +8,7 @@ mod cli;
 mod diagnose;
 mod logfile;
 mod setup;
+mod ui;
 
 use std::io;
 use std::process::ExitCode;
@@ -31,7 +32,7 @@ use crate::logfile::{
 };
 use crate::setup::{
     SetupContext, TcpLoopbackProbe, WinTaskScheduler, WinWslController, run_install,
-    run_start_only, run_status, run_uninstall,
+    run_start_only, run_status_with_ui, run_uninstall,
 };
 
 fn main() -> ExitCode {
@@ -126,7 +127,15 @@ fn main() -> ExitCode {
             ) {
                 Ok(code) => code,
                 Err(err) => {
-                    eprintln!("error: {err}");
+                    if opts.verbose {
+                        eprintln!("error: {err}");
+                    } else {
+                        ui::write_uninstall_error(
+                            &mut io::stderr().lock(),
+                            &err,
+                            ui::UiLang::detect(),
+                        );
+                    }
                     ExitCode::FAILURE
                 }
             };
@@ -134,7 +143,7 @@ fn main() -> ExitCode {
         RunMode::CheckUrl(_)
         | RunMode::Diagnose(_)
         | RunMode::Install(_)
-        | RunMode::Status
+        | RunMode::Status { .. }
         | RunMode::Serve => {}
     }
 
@@ -147,7 +156,8 @@ fn main() -> ExitCode {
     };
 
     let cli_port_override = parsed.overrides.listen_port;
-    let resolved = match resolve_policy(hklm, parsed.overrides) {
+    let cli_user_agent_override = parsed.overrides.user_agent_mode;
+    let mut resolved = match resolve_policy(hklm, parsed.overrides) {
         Ok(r) => r,
         Err(err) => {
             eprintln!("fatal: {err}");
@@ -164,6 +174,16 @@ fn main() -> ExitCode {
             return diagnose::run_check_url(url, &resolved, &pac, dns, &mut stdout);
         }
         RunMode::Diagnose(ref urls) => {
+            if let Ok(ctx) = SetupContext::from_host_env()
+                && let Ok(Some(manifest)) = setup::load_manifest_if_exists(&ctx.manifest_path())
+            {
+                diagnose::apply_installed_manifest_defaults(
+                    &mut resolved,
+                    &manifest,
+                    cli_port_override,
+                    cli_user_agent_override,
+                );
+            }
             let auth = WinSspiKerberosAuth::new();
             let mut stdout = io::stdout().lock();
             return diagnose::run_diagnose(
@@ -208,12 +228,20 @@ fn main() -> ExitCode {
             ) {
                 Ok(code) => code,
                 Err(err) => {
-                    eprintln!("error: {err}");
+                    if opts.verbose {
+                        eprintln!("error: {err}");
+                    } else {
+                        ui::write_install_error(
+                            &mut io::stderr().lock(),
+                            &err,
+                            ui::UiLang::detect(),
+                        );
+                    }
                     ExitCode::FAILURE
                 }
             };
         }
-        RunMode::Status => {
+        RunMode::Status { verbose } => {
             let ctx = match SetupContext::from_host_env() {
                 Ok(c) => c,
                 Err(err) => {
@@ -226,7 +254,7 @@ fn main() -> ExitCode {
             let wsl = WinWslController::new();
             let probe = TcpLoopbackProbe;
             let mut stdout = io::stdout().lock();
-            return match run_status(
+            return match run_status_with_ui(
                 &resolved,
                 cli_port_override,
                 &ctx,
@@ -234,6 +262,8 @@ fn main() -> ExitCode {
                 &scheduler,
                 &wsl,
                 &probe,
+                verbose,
+                ui::UiLang::detect(),
                 &mut stdout,
             ) {
                 Ok(code) => code,
