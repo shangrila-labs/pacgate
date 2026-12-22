@@ -1,6 +1,6 @@
 [package]
 name = "pacgate-win32"
-version = "0.3.0"
+version = "0.3.1"
 description = "Isolated Win32 FFI adapters (WinHTTP PAC, DNS CNAME, SSPI Kerberos, HKLM policy) for pacgate."
 edition.workspace = true
 rust-version.workspace = true

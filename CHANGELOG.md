@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.1](https://github.com/shangrila-labs/pacgate/compare/pacgate-v0.3.0...pacgate-v0.3.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* fix REG QUERY quoting in cmd wrappers and read manifest defaults in --diagnose ([31a902a](https://github.com/shangrila-labs/pacgate/commit/31a902ae493415357cd4d71498bd7433c9fdae00))
+* fix REG QUERY quoting in cmd wrappers and read manifest defaults in --diagnose ([5f0ea26](https://github.com/shangrila-labs/pacgate/commit/5f0ea268fb4224546268186b6b2aecf03227e116))
+
+
+### Miscellaneous Chores
+
+* **deps:** bump googleapis/release-please-action from 5.0.0 to 5.0.3 in the minor-and-patch group ([92a1480](https://github.com/shangrila-labs/pacgate/commit/92a1480da4bcdaf82dcb9bbdef9480a078bead9e))
+
 ## [0.3.0](https://github.com/shangrila-labs/pacgate/compare/pacgate-v0.2.2...pacgate-v0.3.0) (2026-12-22)
 
 
