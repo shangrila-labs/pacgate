@@ -38,7 +38,10 @@ use pacgate_win32::schedule_delete_on_reboot;
 
 use crate::cli::{DEFAULT_DIAGNOSE_URLS, InstallCliOptions, UninstallCliOptions};
 use crate::diagnose;
-use crate::ui::{UiLang, dot_row, format_wsl_label, is_yes_answer, wrapper_verified_from_env};
+use crate::ui::{
+    INCOMPLETE_UNINSTALL_PREFIX, UiLang, WSL_RESTART_FAILED_PREFIX, dot_row, format_wsl_label,
+    is_yes_answer, wrapper_verified_from_env,
+};
 
 /// Relative filename for the persisted non-sensitive install manifest under `state_dir`.
 pub const INSTALL_MANIFEST_FILENAME: &str = "install-state.ini";
@@ -1433,11 +1436,11 @@ where
                 let _ = writeln!(out);
                 let _ = writeln!(out, "Next steps:");
                 let _ = writeln!(out, "  1. Connect to your VPN or office network.");
-                let _ = writeln!(out, "  2. Run 'pacgate status' to check again.");
                 let _ = writeln!(
                     out,
-                    "  3. If it still fails, send 'pacgate --diagnose' output to IT."
+                    "  2. Run 'pacgate --diagnose' to test the connection again."
                 );
+                let _ = writeln!(out, "  3. If it still fails, share that output with IT.");
             }
             UiLang::Fr => {
                 let _ = writeln!(out, "pacgate est installé. Vous pouvez le laisser actif.");
@@ -1448,10 +1451,13 @@ where
                 let _ = writeln!(out);
                 let _ = writeln!(out, "Étapes suivantes :");
                 let _ = writeln!(out, "  1. Connectez-vous au VPN ou au réseau du bureau.");
-                let _ = writeln!(out, "  2. Lancez 'pacgate status' pour vérifier à nouveau.");
                 let _ = writeln!(
                     out,
-                    "  3. Si besoin, envoyez 'pacgate --diagnose' au support."
+                    "  2. Lancez 'pacgate --diagnose' pour retester la connexion."
+                );
+                let _ = writeln!(
+                    out,
+                    "  3. Si le problème persiste, envoyez ce résultat au support."
                 );
             }
         }
@@ -2181,7 +2187,7 @@ where
         let remaining_manifest = make_remaining_manifest(failed_wsl_distros.clone());
         persist_manifest(&ctx.manifest_path(), &remaining_manifest)?;
         return Err(SetupError::WslFailure(format!(
-            "incomplete uninstall: failed to clean WSL distro(s) [{}]; recovery manifest retained at '{}' — re-run 'pacgate uninstall' once WSL is reachable (or pass '--no-wsl' if WSL was uninstalled)",
+            "{INCOMPLETE_UNINSTALL_PREFIX} failed to clean WSL distro(s) [{}]; recovery manifest retained at '{}' — re-run 'pacgate uninstall' once WSL is reachable (or pass '--no-wsl' if WSL was uninstalled)",
             failed_wsl_distros.join(", "),
             ctx.manifest_path().display()
         )));
@@ -2244,7 +2250,13 @@ where
             wsl,
             input,
             out,
-        )?;
+        )
+        .map_err(|err| match err {
+            SetupError::WslFailure(msg) => {
+                SetupError::WslFailure(format!("{WSL_RESTART_FAILED_PREFIX} {msg}"))
+            }
+            other => other,
+        })?;
         wsl_restart_deferred = !restarted;
     }
 
@@ -6778,6 +6790,8 @@ mod tests {
         );
         let off_vpn_text = String::from_utf8(off_vpn_out).expect("utf8");
         assert!(off_vpn_text.contains("You may be off VPN."));
+        assert!(off_vpn_text.contains("Run 'pacgate --diagnose' to test the connection again."));
+        assert!(!off_vpn_text.contains("Run 'pacgate status' to check again."));
         assert!(off_vpn_text.contains("Remember to restart WSL when you are ready"));
 
         // 2. Port-changing upgrade with --no-env --no-wsl must warn clearly in default mode.
@@ -6813,5 +6827,55 @@ mod tests {
         assert!(drift_text.contains("still uses port 3128 (--no-wsl was used)"));
         assert!(drift_text.contains("Needs attention"));
         assert!(!drift_text.contains("All set."));
+
+        // 3. Post-cleanup WSL shutdown failure during uninstall must be distinguished from
+        //    incomplete distro cleanup (manifest is already gone).
+        struct FailingShutdownWsl(MockWsl);
+        impl WslController for FailingShutdownWsl {
+            fn is_available(&self) -> bool {
+                self.0.is_available()
+            }
+            fn list_distros(&self) -> Result<Vec<WslDistroInfo>, SetupError> {
+                self.0.list_distros()
+            }
+            fn apply_distro_proxy(&self, distro: &str, port: u16) -> Result<(), SetupError> {
+                self.0.apply_distro_proxy(distro, port)
+            }
+            fn remove_distro_proxy(&self, distro: &str) -> Result<(), SetupError> {
+                self.0.remove_distro_proxy(distro)
+            }
+            fn check_distro_proxy(&self, distro: &str, port: u16) -> Result<bool, SetupError> {
+                self.0.check_distro_proxy(distro, port)
+            }
+            fn shutdown_wsl(&self) -> Result<(), SetupError> {
+                Err(SetupError::WslFailure("wsl --shutdown failed".to_owned()))
+            }
+        }
+        let fail_shutdown_wsl = FailingShutdownWsl(wsl);
+        let err = super::run_uninstall_with_ui(
+            &UninstallCliOptions {
+                restart_wsl: true,
+                ..UninstallCliOptions::default()
+            },
+            3128,
+            &ctx,
+            &env,
+            &sched,
+            &fail_shutdown_wsl,
+            &probe,
+            UiLang::En,
+            false,
+            &mut stdin,
+            &mut Vec::new(),
+        )
+        .expect_err("shutdown failure must surface");
+        assert!(!ctx.manifest_path().exists());
+        match err {
+            SetupError::WslFailure(ref msg) => {
+                assert!(msg.starts_with(super::WSL_RESTART_FAILED_PREFIX));
+                assert!(!msg.starts_with(super::INCOMPLETE_UNINSTALL_PREFIX));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

@@ -12,6 +12,14 @@ use pacgate_core::error::SetupError;
 
 const DOT_COLUMN_WIDTH: usize = 50;
 
+/// Prefix for `SetupError::WslFailure` returned when uninstall left WSL distro cleanup incomplete
+/// and retained the recovery manifest.
+pub const INCOMPLETE_UNINSTALL_PREFIX: &str = "incomplete uninstall:";
+
+/// Prefix for `SetupError::WslFailure` returned when `wsl --shutdown` failed after uninstall had
+/// already removed the binary and manifest.
+pub const WSL_RESTART_FAILED_PREFIX: &str = "WSL restart failed after cleanup:";
+
 /// Active UI language for Guided Setup output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiLang {
@@ -193,7 +201,9 @@ pub fn write_install_error<W: Write>(out: &mut W, err: &SetupError, lang: UiLang
 pub fn write_uninstall_error<W: Write>(out: &mut W, err: &SetupError, lang: UiLang) {
     let _ = writeln!(out);
     match (err, lang) {
-        (SetupError::WslFailure(_), UiLang::En) => {
+        (SetupError::WslFailure(msg), UiLang::En)
+            if msg.starts_with(INCOMPLETE_UNINSTALL_PREFIX) =>
+        {
             let _ = writeln!(
                 out,
                 "Removal is almost done, but Linux (WSL) could not be reached."
@@ -210,7 +220,9 @@ pub fn write_uninstall_error<W: Write>(out: &mut W, err: &SetupError, lang: UiLa
                 "  2. If WSL was removed permanently, run: pacgate uninstall --no-wsl"
             );
         }
-        (SetupError::WslFailure(_), UiLang::Fr) => {
+        (SetupError::WslFailure(msg), UiLang::Fr)
+            if msg.starts_with(INCOMPLETE_UNINSTALL_PREFIX) =>
+        {
             let _ = writeln!(
                 out,
                 "La suppression est presque terminée, mais WSL ne répond pas."
@@ -222,6 +234,43 @@ pub fn write_uninstall_error<W: Write>(out: &mut W, err: &SetupError, lang: UiLa
             let _ = writeln!(
                 out,
                 "  2. Si WSL a été désinstallé, lancez : pacgate uninstall --no-wsl"
+            );
+        }
+        (SetupError::WslFailure(msg), UiLang::En) if msg.starts_with(WSL_RESTART_FAILED_PREFIX) => {
+            let detail = msg
+                .strip_prefix(WSL_RESTART_FAILED_PREFIX)
+                .map_or(msg.as_str(), str::trim);
+            let _ = writeln!(
+                out,
+                "pacgate has been removed, but WSL could not be restarted automatically."
+            );
+            let _ = writeln!(out, "Detail: {detail}");
+            let _ = writeln!(out);
+            let _ = writeln!(out, "Next steps:");
+            let _ = writeln!(
+                out,
+                "  1. Run 'wsl --shutdown' to finish applying the change to Linux."
+            );
+            let _ = writeln!(out, "  2. Close and reopen your apps and terminals.");
+        }
+        (SetupError::WslFailure(msg), UiLang::Fr) if msg.starts_with(WSL_RESTART_FAILED_PREFIX) => {
+            let detail = msg
+                .strip_prefix(WSL_RESTART_FAILED_PREFIX)
+                .map_or(msg.as_str(), str::trim);
+            let _ = writeln!(
+                out,
+                "pacgate est désinstallé, mais WSL n'a pas pu redémarrer automatiquement."
+            );
+            let _ = writeln!(out, "Détail : {detail}");
+            let _ = writeln!(out);
+            let _ = writeln!(out, "Étapes suivantes :");
+            let _ = writeln!(
+                out,
+                "  1. Lancez 'wsl --shutdown' pour appliquer le changement à Linux."
+            );
+            let _ = writeln!(
+                out,
+                "  2. Fermez puis rouvrez vos applications et terminaux."
             );
         }
         (_, UiLang::En) => {
@@ -248,8 +297,8 @@ mod tests {
     use pacgate_core::error::SetupError;
 
     use super::{
-        UiLang, dot_row, format_wsl_label, is_yes_answer, write_install_error,
-        write_uninstall_error,
+        INCOMPLETE_UNINSTALL_PREFIX, UiLang, WSL_RESTART_FAILED_PREFIX, dot_row, format_wsl_label,
+        is_yes_answer, write_install_error, write_uninstall_error,
     };
 
     #[test]
@@ -302,11 +351,38 @@ mod tests {
         let mut u_fr = Vec::new();
         write_uninstall_error(
             &mut u_fr,
-            &SetupError::WslFailure("offline".to_owned()),
+            &SetupError::WslFailure(format!("{INCOMPLETE_UNINSTALL_PREFIX} offline")),
             UiLang::Fr,
         );
         let u_text = String::from_utf8(u_fr).expect("utf8");
         assert!(u_text.contains("WSL ne répond pas"));
         assert!(u_text.contains("pacgate uninstall --no-wsl"));
+
+        let mut s_en = Vec::new();
+        write_uninstall_error(
+            &mut s_en,
+            &SetupError::WslFailure(format!(
+                "{WSL_RESTART_FAILED_PREFIX} wsl --shutdown exited with 1"
+            )),
+            UiLang::En,
+        );
+        let s_en_text = String::from_utf8(s_en).expect("utf8");
+        assert!(s_en_text.contains("pacgate has been removed"));
+        assert!(s_en_text.contains("wsl --shutdown exited with 1"));
+        assert!(s_en_text.contains("Run 'wsl --shutdown'"));
+        assert!(!s_en_text.contains("backup was kept"));
+
+        let mut s_fr = Vec::new();
+        write_uninstall_error(
+            &mut s_fr,
+            &SetupError::WslFailure(format!(
+                "{WSL_RESTART_FAILED_PREFIX} wsl --shutdown exited with 1"
+            )),
+            UiLang::Fr,
+        );
+        let s_fr_text = String::from_utf8(s_fr).expect("utf8");
+        assert!(s_fr_text.contains("pacgate est désinstallé"));
+        assert!(s_fr_text.contains("wsl --shutdown exited with 1"));
+        assert!(!s_fr_text.contains("sauvegarde"));
     }
 }
