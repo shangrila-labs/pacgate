@@ -631,6 +631,8 @@ where
     let mut created_wslconfig_backup = false;
     let mut applied_wsl_distros: Vec<String> = Vec::new();
     let mut failed_wsl_distro: Option<String> = None;
+    let mut env_port_drift: Option<u16> = None;
+    let mut wsl_port_drift: Option<(u16, Vec<String>)> = None;
 
     let apply_result: Result<bool, SetupError> = (|| {
         // 2. Stage & atomically install binary (unless --in-place or already running from target).
@@ -823,6 +825,7 @@ where
                     .managed_proxy_ports
                     .push(working_manifest.port);
             }
+            env_port_drift = Some(working_manifest.port);
             if opts.verbose {
                 let _ = writeln!(
                     out,
@@ -850,7 +853,9 @@ where
                 (true, UiLang::En) => "   Keep network settings up to date",
                 (true, UiLang::Fr) => "   Actualiser les réglages réseau",
             };
-            let status = if opts.no_env && opts.no_path {
+            let status = if env_port_drift.is_some() {
+                lang.needs_attention()
+            } else if opts.no_env && opts.no_path {
                 lang.skipped()
             } else {
                 lang.done()
@@ -862,12 +867,15 @@ where
         let mut wsl_mutated = false;
 
         if opts.no_wsl {
+            if prev_port != port && !working_manifest.configured_wsl_distros.is_empty() {
+                wsl_port_drift = Some((prev_port, working_manifest.configured_wsl_distros.clone()));
+            }
             if opts.verbose {
-                if prev_port != port && !working_manifest.configured_wsl_distros.is_empty() {
+                if let Some((old_port, ref distros)) = wsl_port_drift {
                     let _ = writeln!(
                         out,
-                        "[WARN] Port changed from {prev_port} to {port} with --no-wsl; previously configured WSL distro(s) [{}] still point to {prev_port}.",
-                        working_manifest.configured_wsl_distros.join(", ")
+                        "[WARN] Port changed from {old_port} to {port} with --no-wsl; previously configured WSL distro(s) [{}] still point to {old_port}.",
+                        distros.join(", ")
                     );
                 }
                 let _ = writeln!(out, "[5/6] Skipping WSL2 configuration (--no-wsl).");
@@ -878,7 +886,12 @@ where
                     (true, UiLang::En) => "   Refresh Linux (WSL)",
                     (true, UiLang::Fr) => "   Actualiser Linux (WSL)",
                 };
-                let _ = writeln!(out, "{}", dot_row(label, lang.skipped()));
+                let status = if wsl_port_drift.is_some() {
+                    lang.needs_attention()
+                } else {
+                    lang.skipped()
+                };
+                let _ = writeln!(out, "{}", dot_row(label, status));
             }
         } else if !wsl_available {
             if opts.verbose {
@@ -1360,6 +1373,8 @@ where
                 let _ = writeln!(out, "Patientez un instant puis lancez : pacgate status");
             }
         }
+        write_port_drift_warnings(out, lang, port, env_port_drift, wsl_port_drift.as_ref());
+        write_pending_restart_and_reopen_hint(out, lang, wsl_restart_deferred);
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1440,6 +1455,23 @@ where
                 );
             }
         }
+        write_port_drift_warnings(out, lang, port, env_port_drift, wsl_port_drift.as_ref());
+        write_pending_restart_and_reopen_hint(out, lang, wsl_restart_deferred);
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if env_port_drift.is_some() || wsl_port_drift.is_some() {
+        let _ = writeln!(
+            out,
+            "{}",
+            match lang {
+                UiLang::En => "pacgate is updated, but some settings still use the previous port.",
+                UiLang::Fr =>
+                    "pacgate est mis à jour, mais certains réglages utilisent encore l'ancien port.",
+            }
+        );
+        write_port_drift_warnings(out, lang, port, env_port_drift, wsl_port_drift.as_ref());
+        write_pending_restart_and_reopen_hint(out, lang, wsl_restart_deferred);
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1498,6 +1530,94 @@ where
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn write_port_drift_warnings<Out: Write>(
+    out: &mut Out,
+    lang: UiLang,
+    new_port: u16,
+    env_port_drift: Option<u16>,
+    wsl_port_drift: Option<&(u16, Vec<String>)>,
+) {
+    if let Some(old_port) = env_port_drift {
+        let _ = writeln!(out);
+        match lang {
+            UiLang::En => {
+                let _ = writeln!(
+                    out,
+                    "Note: Your app network settings still use port {old_port} (--no-env was used)."
+                );
+                let _ = writeln!(
+                    out,
+                    "      Run 'pacgate install --port {new_port}' without --no-env to update them."
+                );
+            }
+            UiLang::Fr => {
+                let _ = writeln!(
+                    out,
+                    "Note : vos réglages réseau utilisent encore le port {old_port} (--no-env)."
+                );
+                let _ = writeln!(
+                    out,
+                    "       Relancez 'pacgate install --port {new_port}' sans --no-env pour les mettre à jour."
+                );
+            }
+        }
+    }
+    if let Some((old_port, distros)) = wsl_port_drift {
+        let _ = writeln!(out);
+        let label = format_wsl_label(lang, distros, "Linux");
+        match lang {
+            UiLang::En => {
+                let _ = writeln!(
+                    out,
+                    "Note: {label} still uses port {old_port} (--no-wsl was used)."
+                );
+                let _ = writeln!(
+                    out,
+                    "      Run 'pacgate install --port {new_port}' without --no-wsl to update it."
+                );
+            }
+            UiLang::Fr => {
+                let _ = writeln!(
+                    out,
+                    "Note : {label} utilise encore le port {old_port} (--no-wsl)."
+                );
+                let _ = writeln!(
+                    out,
+                    "       Relancez 'pacgate install --port {new_port}' sans --no-wsl pour le mettre à jour."
+                );
+            }
+        }
+    }
+}
+
+fn write_pending_restart_and_reopen_hint<Out: Write>(
+    out: &mut Out,
+    lang: UiLang,
+    wsl_restart_deferred: bool,
+) {
+    let _ = writeln!(out);
+    match (wsl_restart_deferred, lang) {
+        (true, UiLang::En) => {
+            let _ = writeln!(
+                out,
+                "Remember to restart WSL when you are ready, then reopen your apps and terminals."
+            );
+        }
+        (false, UiLang::En) => {
+            let _ = writeln!(out, "Close and reopen your apps and terminals to finish.");
+        }
+        (true, UiLang::Fr) => {
+            let _ = writeln!(
+                out,
+                "Pensez à redémarrer WSL plus tard, puis rouvrez vos applications et terminaux."
+            );
+        }
+        (false, UiLang::Fr) => {
+            let _ = writeln!(out, "Fermez puis rouvrez vos applications et terminaux.");
+        }
+    }
 }
 
 /// Executes `pacgate install --start-only`: starts an already-registered per-user Scheduled Task
@@ -6604,5 +6724,94 @@ mod tests {
                 .expect("utf8")
                 .contains("Nothing needed to be removed.")
         );
+    }
+
+    #[test]
+    fn guided_setup_keeps_port_drift_warnings_and_deferred_wsl_restart_hint() {
+        let tmp = TempTestDir::new("guided_codex_fixes");
+        let mut ctx = make_ctx(&tmp.0);
+        let exe = tmp.0.join("pacgate.exe");
+        fs::write(&exe, b"MZ-TEST").expect("write");
+        ctx.current_exe = exe;
+
+        let env = MockEnv::new(true);
+        let listening = std::sync::Arc::new(AtomicBool::new(false));
+        let sched = MockScheduler::new(std::sync::Arc::clone(&listening));
+        let wsl = MockWsl::with_ubuntu();
+        let probe = MockProbe(listening);
+        let resolved_3128 = resolve_policy(None, CliOverrides::default()).expect("3128");
+        let resolved_8118 = resolve_policy(
+            None,
+            CliOverrides {
+                listen_port: Some(8118),
+                ..CliOverrides::default()
+            },
+        )
+        .expect("8118");
+        let mut stdin = Cursor::new(Vec::new());
+
+        // 1. Fresh non-interactive install off VPN with WSL mutation must still remind to restart WSL.
+        let mut off_vpn_out = Vec::new();
+        assert_eq!(
+            super::run_install_with_ui(
+                &InstallCliOptions {
+                    yes: true,
+                    ..InstallCliOptions::default()
+                },
+                &resolved_3128,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &FailingPac,
+                DummyDns,
+                &DummyAuth,
+                UiLang::En,
+                false,
+                &mut stdin,
+                &mut off_vpn_out,
+            )
+            .expect("off-vpn wsl install"),
+            ExitCode::SUCCESS
+        );
+        let off_vpn_text = String::from_utf8(off_vpn_out).expect("utf8");
+        assert!(off_vpn_text.contains("You may be off VPN."));
+        assert!(off_vpn_text.contains("Remember to restart WSL when you are ready"));
+
+        // 2. Port-changing upgrade with --no-env --no-wsl must warn clearly in default mode.
+        let mut drift_out = Vec::new();
+        assert_eq!(
+            super::run_install_with_ui(
+                &InstallCliOptions {
+                    no_env: true,
+                    no_wsl: true,
+                    yes: true,
+                    ..InstallCliOptions::default()
+                },
+                &resolved_8118,
+                "test-os",
+                &ctx,
+                &env,
+                &sched,
+                &wsl,
+                &probe,
+                &DummyPac,
+                DummyDns,
+                &DummyAuth,
+                UiLang::En,
+                false,
+                &mut stdin,
+                &mut drift_out,
+            )
+            .expect("drift upgrade"),
+            ExitCode::SUCCESS
+        );
+        let drift_text = String::from_utf8(drift_out).expect("utf8");
+        assert!(drift_text.contains("still use port 3128 (--no-env was used)"));
+        assert!(drift_text.contains("still uses port 3128 (--no-wsl was used)"));
+        assert!(drift_text.contains("Needs attention"));
+        assert!(!drift_text.contains("All set."));
     }
 }
