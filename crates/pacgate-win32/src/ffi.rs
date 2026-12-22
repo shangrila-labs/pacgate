@@ -530,6 +530,7 @@ pub mod win {
             handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
             add: i32,
         ) -> i32;
+        pub fn GetUserDefaultUILanguage() -> u16;
     }
 
     #[link(name = "winhttp")]

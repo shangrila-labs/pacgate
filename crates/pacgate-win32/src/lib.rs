@@ -9,6 +9,7 @@
 pub mod ctrl;
 pub mod dns;
 mod ffi;
+pub mod locale;
 pub mod registry;
 pub mod sspi;
 pub mod sysenv;
@@ -16,6 +17,7 @@ pub mod winhttp;
 
 pub use ctrl::{install_ctrl_handler, notify_shutdown_complete, watch_headless_parent_exit};
 pub use dns::WinDnsCnameResolver;
+pub use locale::{LANG_FRENCH, lang_id_is_french, system_ui_is_french};
 pub use registry::{HKLM_POLICY_SUBKEY, WinHklmPolicyStore};
 pub use sspi::WinSspiKerberosAuth;
 pub use sysenv::{
